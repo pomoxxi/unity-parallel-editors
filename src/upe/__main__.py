@@ -54,6 +54,7 @@ def parser() -> argparse.ArgumentParser:
     start.add_argument("--brief", required=True, help="the brief, or @file to read it from a file")
     start.add_argument("--claim", action="append", required=True, help="a path, folder/ or glob; repeat for more")
     start.add_argument("--base", help="start from this ref instead of the target")
+    start.add_argument("--pool", help="use only slots reserved for this named pool in upe.toml [slot_pools]")
 
     for name, text in (("land", "merge, check, write the council brief"),
                        ("withdraw", "give up a pending land; the task keeps its slot, branch and claim"),
@@ -179,7 +180,7 @@ def main(argv: list[str] | None = None) -> int:
 def run(flow: Flow, args: argparse.Namespace) -> int:
     if args.command == "start":
         brief = Path(args.brief[1:]).read_text(encoding="utf-8") if args.brief.startswith("@") else args.brief
-        task = flow.start(args.task_id, brief, args.claim, args.base)
+        task = flow.start(args.task_id, brief, args.claim, args.base, pool=args.pool)
         path = flow.workspaces.workspace(task.task_id).path
         tests = flow.tests_answer(path)
         emit(args, {"task": task.task_id, "state": task.state, "slot": str(path), "branch": f"upe/{task.task_id}",

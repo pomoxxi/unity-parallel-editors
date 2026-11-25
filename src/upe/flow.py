@@ -540,6 +540,7 @@ class Config:
     yaml_merge: Path | None = None  # else the one beside the Editor
     job_workers: int | None = 4
     max_slots: int | None = None  # cap total slots on disk; None leaves it unbounded
+    slot_pools: dict[str, tuple[str, ...]] = field(default_factory=dict)  # pool name -> reserved slot names
     council_effort: str = "medium"  # the effort council members are started at; `land` says so (decision 12)
     # The CPU priority of everything the tool runs: "below_normal" gives way to the user's own programs.
     editor_priority: str = "below_normal"
@@ -588,6 +589,7 @@ class Config:
             yaml_merge=p("yaml_merge"),
             job_workers=data.get("job_workers", 4),
             max_slots=_optional_pos_int(path, data, "max_slots"),
+            slot_pools=_slot_pools(path, data),
             council_effort=data.get("council_effort", "medium"),
             editor_priority=editor_priority,
             refresh_golden_after_land=bool(data.get("refresh_golden_after_land", True)),
@@ -688,6 +690,7 @@ class Flow:
         self.workspaces = workspaces or Workspaces(
             config.repo, config.root, config.golden, runner=runner,
             local_copies=config.local_copies, max_slots=config.max_slots,
+            slot_pools=config.slot_pools,
         )
         self.merger = merger or Merger(
             config.repo,
@@ -1172,7 +1175,14 @@ class Flow:
 
     # Start ---------------------------------------------------------------
 
-    def start(self, task_id: str, brief: str, claim: Sequence[str], base: str | None = None) -> Task:
+    def start(
+        self,
+        task_id: str,
+        brief: str,
+        claim: Sequence[str],
+        base: str | None = None,
+        pool: str | None = None,
+    ) -> Task:
         """Claim, isolate, and put the tool's package in. Raises ClaimRefused on overlap."""
         if self._task_path(task_id).exists():
             try:
@@ -1201,7 +1211,7 @@ class Flow:
         try:
             with self._task_lock(task_id):
                 inside = True
-                return self._start(task_id, brief, claim, base_commit)
+                return self._start(task_id, brief, claim, base_commit, pool=pool)
         except FlowError:
             if inside:
                 raise
@@ -1211,7 +1221,14 @@ class Flow:
             raise FlowError(f"task {task_id}: another upe command is working on it, so nothing was claimed. "
                             f"{next_step(task_id, 'starting', facts)}") from None
 
-    def _start(self, task_id: str, brief: str, claim: Sequence[str], base_commit: str) -> Task:
+    def _start(
+        self,
+        task_id: str,
+        brief: str,
+        claim: Sequence[str],
+        base_commit: str,
+        pool: str | None = None,
+    ) -> Task:
         """`start`, under the task's lock. It must not ask `situation()` or `start_facts()`: the lock reads as held
         from another handle of this process."""
         if self._task_path(task_id).exists():
@@ -1244,7 +1261,7 @@ class Flow:
             # Inside the `try`: a Ctrl-C the instant the claim is written is undone too. No claim of this
             # id was there (checked above, under the lock), so the undo frees only this one.
             self.registry.claim(task_id, claim, locked=True)
-            ws = self.workspaces.create(task_id, base_commit)
+            ws = self.workspaces.create(task_id, base_commit, pool=pool)
             agent_package.install(ws.path, self.cli, self.package_source)
             if Claim.of(task_id, claim).covers(MANIFEST):
                 agent_package.allow_manifest_edits(ws.path)
@@ -3207,6 +3224,20 @@ def _optional_pos_int(path: Path, data: dict, key: str) -> int | None:
     if isinstance(value, bool) or not isinstance(value, int) or value < 1:
         raise FlowError(f"{path}: {key} must be an integer of 1 or more")
     return value
+
+
+def _slot_pools(path: Path, data: dict) -> dict[str, tuple[str, ...]]:
+    raw = data.get("slot_pools")
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise FlowError(f"{path}: slot_pools must be a table of pool names to slot lists")
+    pools: dict[str, tuple[str, ...]] = {}
+    for name, slots in raw.items():
+        if not isinstance(slots, list) or not slots or not all(isinstance(s, str) for s in slots):
+            raise FlowError(f"{path}: slot_pools.{name} must be a non-empty list of slot names (e.g. [\"s1\"])")
+        pools[name] = tuple(slots)
+    return pools
 
 
 def _under(path: Path, folder: Path) -> bool:

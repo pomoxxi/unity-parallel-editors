@@ -46,6 +46,12 @@ job_workers = 4
 # `upe prune`. Leave unset for no cap.
 # max_slots = 4
 
+# Optional dedicated slot pools: maps a pool name to exact slot names reserved for it.
+# Tasks started with `--pool <name>` may ONLY take those slots; tasks without `--pool`
+# never touch them and cannot starve them.
+# [slot_pools]
+# clouds-weather = ["s1"]
+
 # CPU priority of everything the tool runs (git, robocopy, the CLI, Editors).
 # "below_normal" gives way to the user's own programs when the CPU is busy; the
 # judge's high/normal/low are then NORMAL/BELOW_NORMAL/IDLE. "normal" restores
