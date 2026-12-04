@@ -256,8 +256,8 @@ class DirtCase(FlowCase):
         asset(self.repo, "Assets/Other/Keep.cs", "class Keep {}\n")
         commit(self.repo, "the target's files")
 
-    def dash(self, flow, claim=CLAIM):
-        flow.start("dash", "Add a dash.", claim)
+    def dash(self, flow, claim=CLAIM, new=()):
+        flow.start("dash", "Add a dash.", claim, new=new)
         return self.work(flow, "dash", "Assets/Features/Dash/Dash.cs", "class Dash {}\n")
 
     @staticmethod
@@ -316,19 +316,20 @@ class LandDirtTests(DirtCase):
 
     def test_a_meta_a_case_a_glob_and_a_shared_file_are_inside(self):
         cases = [
-            ("a .meta beside a claimed file", ["Assets/Features/Dash/Dash.cs"], "Assets/Features/Dash/Dash.cs.meta"),
-            ("the claim in another case", ["assets/features/dash/"], "Assets/Features/Dash/Old.cs"),
-            ("a glob claim", ["Assets/Features/Dash/*.cs"], "Assets/Features/Dash/Old.cs"),
-            ("a folder .meta on the way to the claim", CLAIM, "Assets/Features.meta"),
-            ("a shared file", CLAIM, "ProjectSettings/TagManager.asset"),
+            # Dash.cs is the task's new file, which the base does not have.
+            ("a .meta beside a claimed file", [], ["Assets/Features/Dash/Dash.cs"], "Assets/Features/Dash/Dash.cs.meta"),
+            ("the claim in another case", ["assets/features/dash/"], [], "Assets/Features/Dash/Old.cs"),
+            ("a glob claim", ["Assets/Features/Dash/*.cs"], [], "Assets/Features/Dash/Old.cs"),
+            ("a folder .meta on the way to the claim", CLAIM, [], "Assets/Features.meta"),
+            ("a shared file", CLAIM, [], "ProjectSettings/TagManager.asset"),
         ]
-        for i, (name, claim, rel) in enumerate(cases):
+        for i, (name, claim, new, rel) in enumerate(cases):
             with self.subTest(name):
                 if i:
                     self.tearDown()
                     self.setUp()
                 flow = self.flow()
-                wt = self.dash(flow, claim)
+                wt = self.dash(flow, claim, new)
                 self.change(wt, rel, "changed, not staged")
                 self.refused_naming(flow, rel)
 

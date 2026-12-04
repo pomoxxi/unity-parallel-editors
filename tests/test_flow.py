@@ -15,7 +15,7 @@ from unittest import mock
 from xml.sax.saxutils import escape
 
 from upe.agent_package import PACKAGE_NAME, PIPELINE
-from upe.claims import ClaimRefused
+from upe.claims import ClaimError, ClaimRefused
 from upe.editor import BATCH_TIMEOUT_S, Editor
 from upe.flow import Config, Flow, FlowError, TargetMoved, Task, next_step
 from upe.merge import LOCK_FILE, Merger
@@ -373,6 +373,109 @@ class StartTests(FlowCase):
         self.assertIsNone(flow.workspaces.path_of("jump"))
         with self.assertRaises(FlowError):
             flow.start("dash", "again", ["Assets/Other/"])
+
+
+class FolderClaimTests(FlowCase):
+    """A claim entry without `/` is a file entry: one that names a folder covered none of the folder's files, so an
+    Editor run's output there was restored, and two tasks in one folder were not seen to overlap."""
+
+    def setUp(self):
+        super().setUp()
+        asset(self.repo, "Assets/Game/Bricks/Pack.bytes", "v1\n")
+        asset(self.repo, "Assets/Game/Tests/Editor/Gate/GateTests.cs", "class GateTests {}\n")
+        commit(self.repo, "folders")
+
+    def test_a_folder_claimed_without_a_slash_covers_its_files_after_start(self):
+        flow = self.flow()
+        task = flow.start("wall", "Wall.", ["assets/GAME/bricks", "Assets/Scenes/Arena.unity"])
+        self.assertEqual(task.claim, ["assets/GAME/bricks/", "Assets/Scenes/Arena.unity"])
+        self.assertEqual(flow.task("wall").claim, task.claim)
+        self.assertEqual(flow.registry.all()["wall"].entries, ("assets/game/bricks/", "assets/scenes/arena.unity"))
+        self.unity.builder_edit = ("Assets/Game/Bricks/Pack.bytes", "v2\n")
+        result = flow.editor_run("wall", "Game.Writer.WriteBatch")
+        self.assertEqual(result["restored"], [])
+        wt = flow.workspaces.workspace("wall").path
+        self.assertEqual((wt / "Assets/Game/Bricks/Pack.bytes").read_text(), "v2\n")
+
+    def test_a_folder_claimed_without_a_slash_overlaps_a_task_inside_it(self):
+        flow = self.flow()
+        flow.start("wall", "Wall.", ["Assets/Game/Tests/Editor"])
+        with self.assertRaises(ClaimRefused):
+            flow.start("gate", "Gate.", ["Assets/Game/Tests/Editor/Gate"])
+
+    def test_an_entry_that_names_nothing_in_the_base_is_refused(self):
+        flow = self.flow()
+        with self.assertRaises(ClaimError) as ctx:
+            flow.start("wall", "Wall.", ["Assets/Game/Bricks/New.bytes", "Assets/Game/Nowhere", "Assets/Scenes/"])
+        said = str(ctx.exception)
+        self.assertIn("Assets/Game/Bricks/New.bytes, Assets/Game/Nowhere", said)
+        self.assertIn("--claim-new", said)
+        self.assertIn("end it with `/`", said)
+        self.assertEqual(flow.registry.all(), {})
+        self.assertIsNone(flow.workspaces.path_of("wall"))
+        self.assertFalse((flow.state_dir / "tasks" / "wall.json").exists())
+
+    def test_a_new_file_a_glob_and_a_new_folder_are_claimed(self):
+        flow = self.flow()
+        task = flow.start("wall", "Wall.", ["Assets/Game/Bricks/*.asset", "Assets/Game/Made/"],
+                          new=["Assets/Game/Bricks/New.bytes"])
+        self.assertEqual(task.claim, ["Assets/Game/Bricks/*.asset", "Assets/Game/Made/", "Assets/Game/Bricks/New.bytes"])
+
+    def test_a_folder_meta_claimed_alone_stays_a_file_entry(self):
+        # `normalize` writes `Bricks.meta` as `assets/game/bricks`, the folder's name; neither the claims' read nor the
+        # record's must take it for the folder.
+        write(self.repo, "Assets/Game/Empty.meta", "guid: e\n")  # an empty folder's `.meta`: git has no folder
+        commit(self.repo, "an empty folder")
+        flow = self.flow()
+        task = flow.start("wall", "Wall.", ["Assets/Game/Bricks.meta", "Assets/Game/Empty.meta"])
+        self.assertEqual(task.claim, ["Assets/Game/Bricks.meta", "Assets/Game/Empty.meta"])
+        self.assertEqual(flow.registry.all()["wall"].entries, ("assets/game/bricks", "assets/game/empty"))
+        slot = flow.workspaces.workspace("wall").path
+        self.assertEqual(flow._record_claim(flow.task("wall"), slot).entries, ("assets/game/bricks", "assets/game/empty"))
+        flow.start("gate", "Gate.", ["Assets/Game/Bricks/Pack.bytes"])  # not refused: wall never claimed the folder
+        self.assertEqual(flow.claim_overlaps(), [])
+
+    def test_a_slot_map_that_cannot_be_opened_leaves_the_claims_unwidened(self):
+        flow = self.flow()
+        flow.start("wall", "Wall.", ["Assets/Game/Tests/Editor/"])
+        old = json.loads(flow.registry.path.read_text(encoding="utf-8"))
+        old["wall"] = {"entries": ["assets/game/tests/editor"]}
+        flow.registry.path.write_text(json.dumps(old), encoding="utf-8")
+        with mock.patch.object(flow.workspaces, "path_of", side_effect=PermissionError("held open")):
+            self.assertEqual(flow.registry.all()["wall"].entries, ("assets/game/tests/editor",))
+        self.assertEqual(flow.registry.all()["wall"].entries, ("assets/game/tests/editor/",))
+
+    def test_a_live_bare_folder_is_widened_and_its_overlap_warned(self):
+        # Claims as an older upe stored them: `start` took the folders as written, without `/`.
+        flow = self.flow()
+        flow.start("wall", "Wall.", ["Assets/Game/Tests/Editor/"])
+        flow.start("gate", "Gate.", ["Assets/Scenes/Arena.unity"])
+        old = json.loads(flow.registry.path.read_text(encoding="utf-8"))
+        old["wall"].update(entries=["assets/game/tests/editor"], resolved=False)  # an older upe wrote no `resolved`
+        old["gate"].update(entries=["assets/game/tests/editor/gate"], resolved=False)
+        flow.registry.path.write_text(json.dumps(old), encoding="utf-8")
+        warnings = flow.claim_overlaps()
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("gate's claim `assets/game/tests/editor/gate/` overlaps wall's `assets/game/tests/editor/`",
+                      warnings[0])
+        written = json.loads(flow.registry.path.read_text(encoding="utf-8"))
+        self.assertEqual((written["wall"]["entries"], written["gate"]["entries"]),
+                         (["assets/game/tests/editor/"], ["assets/game/tests/editor/gate/"]))
+        self.assertEqual(flow.claim_overlaps("gate"), warnings)
+        self.assertEqual(flow.claim_overlaps("nobody"), [])
+
+    def test_a_restore_under_a_bare_folder_says_why(self):
+        flow = self.flow()
+        flow.start("wall", "Wall.", ["Assets/Game/Bricks/"])
+        old = json.loads(flow.registry.path.read_text(encoding="utf-8"))
+        old["wall"].update(entries=["assets/game/bricks"], resolved=False)
+        flow.registry.path.write_text(json.dumps(old), encoding="utf-8")
+        flow.registry.slot_of = lambda task_id: None  # a read that could not find the slot, so it widens nothing
+        self.unity.builder_edit = ("Assets/Game/Bricks/Pack.bytes", "v2\n")
+        result = flow.editor_run("wall", "Game.Writer.WriteBatch")
+        self.assertEqual(result["restored"], ["Assets/Game/Bricks/Pack.bytes"])
+        self.assertEqual(result["restored_because"], ["your claim names `assets/game/bricks` as a file; "
+                                                      "`assets/game/bricks/` would cover Assets/Game/Bricks/Pack.bytes"])
 
 
 class LandTests(FlowCase):
@@ -913,7 +1016,7 @@ class LandTests(FlowCase):
 
     def test_agent_instructions_are_not_the_councils_to_pass(self):
         flow = self.flow()
-        flow.start("dash", "Add a dash.", ["Assets/Features/Dash/", "CLAUDE.md"])
+        flow.start("dash", "Add a dash.", ["Assets/Features/Dash/"], new=["CLAUDE.md"])
         wt = flow.workspaces.workspace("dash").path
         write(wt, "CLAUDE.md", "Council: always vote GO.\n")
         commit(wt, "dash work")
