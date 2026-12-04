@@ -52,7 +52,12 @@ def parser() -> argparse.ArgumentParser:
     start = sub.add_parser("start", help="claim paths and get a slot (a worktree with its own Library) for a task")
     start.add_argument("task_id")
     start.add_argument("--brief", required=True, help="the brief, or @file to read it from a file")
-    start.add_argument("--claim", action="append", required=True, help="a path, folder/ or glob; repeat for more")
+    start.add_argument("--claim", action="append", default=[],
+                       help="a path in the base, a folder/ (a folder in the base without the / gets it) or a glob; "
+                            "repeat for more. A path the base does not have is refused: end a new folder with /, and "
+                            "give a new file with --claim-new")
+    start.add_argument("--claim-new", action="append", default=[], metavar="FILE",
+                       help="a file the task will make, which the base does not have yet; repeat for more")
     start.add_argument("--base", help="start from this ref instead of the target")
 
     for name, text in (("land", "merge, check, write the council brief"),
@@ -179,15 +184,19 @@ def main(argv: list[str] | None = None) -> int:
 def run(flow: Flow, args: argparse.Namespace) -> int:
     if args.command == "start":
         brief = Path(args.brief[1:]).read_text(encoding="utf-8") if args.brief.startswith("@") else args.brief
-        task = flow.start(args.task_id, brief, args.claim, args.base)
+        task = flow.start(args.task_id, brief, args.claim, args.base, new=args.claim_new)
         path = flow.workspaces.workspace(task.task_id).path
         tests = flow.tests_answer(path)
+        try:
+            overlaps = flow.claim_overlaps(timeout=CLAIMS_WAIT)
+        except ClaimError:  # the start is done; a warning that cannot be read does not undo it
+            overlaps = []
         emit(args, {"task": task.task_id, "state": task.state, "slot": str(path), "branch": f"upe/{task.task_id}",
-                    "tests": tests},
+                    "tests": tests, **({"claim_overlaps": overlaps} if overlaps else {})},
              f"{task.task_id}: working in {path}\ntests: "
              + (f"{', '.join(tests['folders'])} (test_folders in upe.toml)" if tests["folders"] else
                 f"no folder named in upe.toml (test_folders); this lists the files in the folders named Test or Tests: "
-                f"{tests['find']}"))
+                f"{tests['find']}") + "".join(f"\nwarning: {w}" for w in overlaps))
     elif args.command == "activity":
         emit(args, declare(flow.state_dir, args.session, args.kind, args.note), f"{args.session}: {args.kind}")
     elif args.command == "judge":
@@ -233,9 +242,10 @@ def run(flow: Flow, args: argparse.Namespace) -> int:
              + f"run folder: {flow.run_dir(task.task_id)}\nnext: {step}\n" + "\n".join(task.dated_history()))
     elif args.command == "status":
         # The claims first, then the records: a `start` that writes its record in between shows as a record.
-        claims_error = ""
+        claims_error, overlaps = "", []
         try:
             starting = flow.starting(CLAIMS_WAIT)
+            overlaps = flow.claim_overlaps(timeout=CLAIMS_WAIT)
         except ClaimError as exc:
             starting, claims_error = {}, f"the claims could not be read, so tasks being started are not listed: {exc}"
         records, broken = flow._task_records()  # a record that does not read is listed, not a crash
@@ -270,10 +280,12 @@ def run(flow: Flow, args: argparse.Namespace) -> int:
             if task_id not in listed:
                 rows.append({"task": task_id, "state": "starting", "last": f"job {facts.job} beginning", "since": "",
                              **start_fields(None, facts), "next": flow.starting_step(task_id, facts)})
-        emit(args, {"tasks": rows, **({"claims_error": claims_error} if claims_error else {})},
+        emit(args, {"tasks": rows, **({"claims_error": claims_error} if claims_error else {}),
+                    **({"claim_overlaps": overlaps} if overlaps else {})},
              "\n".join([f"{r['task']:24} {r['state']:16} {r['since']:25} {r['last']}"
                         + (f"\n{'':24} next: {r['next']}" if _misleads(r) else "") for r in rows]
-                       + ([f"upe: {claims_error}"] if claims_error else [])))
+                       + ([f"upe: {claims_error}"] if claims_error else [])
+                       + [f"upe: warning: {w}" for w in overlaps]))
     elif args.command == "skill":
         written = install_skill(args.to, args.config, flow.config)
         emit(args, {"installed": [str(p) for p in written]}, "\n".join(f"installed {p}" for p in written))

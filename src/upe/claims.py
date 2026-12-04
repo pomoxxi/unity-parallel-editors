@@ -9,6 +9,10 @@ A claim entry is one of:
 - a folder, ending in `/`: `Assets/Features/Dash/`
 - a glob: `Assets/Prefabs/Enemy*.prefab` (`*`, `?`, `[...]`, and `**` for any depth)
 
+An entry without `/` that names a folder is a file entry, which covers none of the folder's files. `start` writes
+such an entry as `path/` when the folder is in the task's base (`Flow._start`), and the registry does the same, on
+each read, for an entry that is a folder in its task's slot (`ClaimRegistry`): claims an older version stored.
+
 Paths are relative to the project root, compared with forward slashes and
 case-insensitively (Windows). Claiming an asset also claims its `.meta`.
 Glob-against-glob overlap is judged conservatively: if it cannot be ruled
@@ -25,7 +29,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Iterable, Iterator
+from typing import Callable, Iterable, Iterator
 
 _WILDCARD = re.compile(r"[*?\[]")
 
@@ -91,6 +95,10 @@ class Entry:
         return bool(_WILDCARD.search(self.text))
 
     @property
+    def is_file(self) -> bool:
+        return not self.is_folder and not self.is_glob
+
+    @property
     def literal_prefix(self) -> str:
         match = _WILDCARD.search(self.text)
         return self.text if match is None else self.text[: match.start()]
@@ -144,6 +152,23 @@ class Claim:
     def covers(self, path: str) -> bool:
         p = normalize(path)
         return any(Entry(e).covers(p) for e in self.entries)
+
+    def widened(self, is_folder: Callable[[str], bool]) -> "Claim":
+        """This claim with each file entry that `is_folder` says is a folder written as one, `entry/`."""
+        entries = tuple(sorted({e + "/" if Entry(e).is_file and is_folder(e) else e for e in self.entries}))
+        return self if entries == self.entries else Claim(self.task_id, entries, self.since, self.locked)
+
+
+def bare_folder_notes(paths: Iterable[str], claim: Claim) -> list[str]:
+    """Why each of `paths` that lies under a file entry of `claim` is outside it: the entry names its folder without `/`."""
+    notes = []
+    for e in claim.entries:
+        if Entry(e).is_file:
+            under = [p for p in paths if normalize(p).startswith(e + "/")]
+            if under:
+                notes.append(f"your claim names `{e}` as a file; `{e}/` would cover {', '.join(under[:5])}"
+                             + (f" and {len(under) - 5} more" if len(under) > 5 else ""))
+    return notes
 
 
 def _folder_meta_on_the_way(path: str, claim: Claim) -> bool:
@@ -265,13 +290,20 @@ def lock_held(lock_path: Path) -> bool:
 
 
 class ClaimRegistry:
-    """Running tasks' claims in one JSON file, changed under a file lock."""
+    """Running tasks' claims in one JSON file, changed under a file lock.
 
-    def __init__(self, path: Path | str, lock_timeout: float = 30.0, stale_lock_after: float = 120.0):
+    `slot_of` gives a task's slot, or None. Each read widens a file entry that is a folder in its task's slot
+    (`Claim.widened`) and writes the widened claims back, under the lock the read holds. A widened folder can overlap
+    another task's claim, which `claim` would have refused; `overlaps` lists those, and nothing is refused or stopped.
+    """
+
+    def __init__(self, path: Path | str, lock_timeout: float = 30.0, stale_lock_after: float = 120.0,
+                 slot_of: Callable[[str], Path | None] | None = None):
         self.path = Path(path)
         self.lock_path = self.path.with_suffix(self.path.suffix + ".lock")
         self.lock_timeout = lock_timeout
         self.stale_lock_after = stale_lock_after
+        self.slot_of = slot_of
 
     def _locked(self, timeout: float | None = None):
         return file_lock(self.lock_path, ClaimError, self.lock_timeout if timeout is None else timeout,
@@ -288,7 +320,17 @@ class ClaimRegistry:
                 isinstance(v, dict) and isinstance(v.get("entries"), list) and all(isinstance(e, str) for e in v["entries"])
                 and isinstance(v.get("since", ""), str) and isinstance(v.get("locked", False), bool) for v in raw.values())):
             raise ClaimError(f"claims registry {self.path} does not read (a field of the wrong kind); tell the user")
-        return {tid: Claim(tid, tuple(v["entries"]), v.get("since", ""), v.get("locked", False)) for tid, v in raw.items()}
+        claims = {tid: Claim(tid, tuple(v["entries"]), v.get("since", ""), v.get("locked", False)) for tid, v in raw.items()}
+        widened = {tid: self._widened(c) for tid, c in claims.items()}
+        if widened != claims:
+            self._write(widened)
+        return widened
+
+    def _widened(self, claim: Claim) -> Claim:
+        if self.slot_of is None or not any(Entry(e).is_file for e in claim.entries):
+            return claim
+        slot = self.slot_of(claim.task_id)
+        return claim if slot is None else claim.widened(lambda e: (slot / e).is_dir())
 
     def _write(self, claims: dict[str, Claim]) -> None:
         data = {c.task_id: {"entries": list(c.entries), "since": c.since, **({"locked": True} if c.locked else {})}
@@ -299,6 +341,14 @@ class ClaimRegistry:
         """Every claim. `timeout` caps the wait for the lock (ClaimError after it); a read only needs a short one."""
         with self._locked(timeout):
             return self._read()
+
+    def overlaps(self, timeout: float | None = None) -> list[tuple[str, str, str, str]]:
+        """Each pair of entries of two tasks that overlap, as (task, entry, other task, its entry), the tasks in
+        order of their ids. `claim` refuses an overlap, so these come from a read that widened a folder."""
+        claims = self.all(timeout)
+        ids = sorted(claims)
+        return [(a, ea, b, eb) for i, a in enumerate(ids) for b in ids[i + 1:]
+                for ea, eb in claims[a].overlaps(claims[b])]
 
     def claim(self, task_id: str, entries: Iterable[str], *, locked: bool = False) -> Claim:
         """Record the claim, or raise ClaimRefused naming every overlap. Atomic. `locked`: the claim's `start` holds

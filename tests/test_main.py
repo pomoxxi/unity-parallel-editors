@@ -59,6 +59,48 @@ class MainTests(unittest.TestCase):
         code, out, _ = self.main("--json", "status")
         self.assertEqual([(t["task"], t["state"]) for t in json.loads(out)["tasks"]], [("quiet", "starting")])
 
+    def test_status_and_start_warn_of_claims_a_widened_folder_makes_overlap(self):
+        # Claims as an older upe stored them, a folder without `/`: the read widens each folder in its task's slot.
+        from upe.flow import Task
+        from upe.workspace import Workspace
+
+        state = self.tmp / "work" / ".upe"
+        state.mkdir(parents=True)
+        for slot in ("s1", "s2"):
+            (self.tmp / "work" / "slots" / slot / "Assets/Game/Tests/Editor/Gate").mkdir(parents=True)
+        (state / "slots.json").write_text(json.dumps({"s1": "wall", "s2": "gate"}))
+        (state / "claims.json").write_text(json.dumps({"wall": {"entries": ["assets/game/tests/editor"]},
+                                                       "gate": {"entries": ["assets/game/tests/editor/gate"]}}))
+        code, out, _ = self.main("--json", "status")
+        warnings = json.loads(out)["claim_overlaps"]
+        self.assertEqual(code, 0)
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("gate's claim `assets/game/tests/editor/gate/` overlaps wall's `assets/game/tests/editor/`",
+                      warnings[0])
+        self.assertIn(f"upe: warning: {warnings[0]}", self.main("status")[1])
+        task = Task("dash", "b", ["Assets/A/"], "x", "main")
+        slot = Workspace("dash", self.tmp / "s9", "upe/dash")
+        with mock.patch.object(cli.Flow, "start", return_value=task), \
+                mock.patch("upe.workspace.Workspaces.workspace", return_value=slot):
+            answer = json.loads(self.main("--json", "start", "dash", "--brief", "b", "--claim", "Assets/A/")[1])
+            text = self.main("start", "dash", "--brief", "b", "--claim", "Assets/A/")[1]
+        self.assertEqual(answer["claim_overlaps"], warnings)
+        self.assertIn(f"warning: {warnings[0]}", text)
+
+    def test_start_takes_new_files_apart_from_the_claim(self):
+        from upe.flow import Task
+        from upe.workspace import Workspace
+
+        task = Task("dash", "b", ["Assets/A.cs"], "x", "main")
+        slot = Workspace("dash", self.tmp / "s9", "upe/dash")
+        with mock.patch.object(cli.Flow, "start", return_value=task) as start, \
+                mock.patch("upe.workspace.Workspaces.workspace", return_value=slot):
+            code = self.main("start", "dash", "--brief", "b", "--claim-new", "Assets/A.cs")[0]
+        self.assertEqual(code, 0)
+        self.assertEqual(start.call_args.args[2], [])
+        self.assertEqual(start.call_args.kwargs["new"], ["Assets/A.cs"])
+        self.assertIn("--claim-new", cli.parser()._subparsers._group_actions[0].choices["start"].format_help())
+
     def test_status_lists_a_broken_record_and_shows_times(self):
         tasks = self.tmp / "work" / ".upe" / "tasks"
         tasks.mkdir(parents=True)

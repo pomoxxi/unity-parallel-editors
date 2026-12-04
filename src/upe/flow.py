@@ -37,7 +37,8 @@ from .checks import (
     run_scene_check, run_tests, run_tests_by_classes, scene_checks, scene_plan, static_checks, unity_checks,
 )
 from .kept import BY_CLASSES, BY_FULL_RUN, BY_OWN, ClassRun, FullScenes, Kept, KeptStore, SceneStore, decide as known_failures
-from .claims import Claim, ClaimError, ClaimRegistry, Entry, file_lock, lock_held, normalize, unclaimed, write_atomic
+from .claims import (Claim, ClaimError, ClaimRegistry, Entry, bare_folder_notes, file_lock, lock_held, normalize,
+                     unclaimed, write_atomic)
 from .council import Ballot, CouncilError, Evidence, Verdict, brief, decide as count_votes, gather_diffs, render_decision
 from .editor import BATCH_TIMEOUT_S, Editor, find_editor, yaml_merge_for
 from .merge import CANDIDATE_PREFIX, LOCK_FILE, MANIFEST, MergeError, Merger, MergeReport, Step, unity_yaml_merge, yaml_merge_flags
@@ -684,7 +685,7 @@ class Flow:
         self._say = progress or (lambda message: None)  # a line per step of a long command, for the job log
         self._identity = identity or identities.agent_process
         self.state_dir = config.root / ".upe"
-        self.registry = ClaimRegistry(self.state_dir / "claims.json")
+        self.registry = ClaimRegistry(self.state_dir / "claims.json", slot_of=self._slot_or_none)
         self.workspaces = workspaces or Workspaces(
             config.repo, config.root, config.golden, runner=runner,
             local_copies=config.local_copies, max_slots=config.max_slots,
@@ -1172,8 +1173,10 @@ class Flow:
 
     # Start ---------------------------------------------------------------
 
-    def start(self, task_id: str, brief: str, claim: Sequence[str], base: str | None = None) -> Task:
-        """Claim, isolate, and put the tool's package in. Raises ClaimRefused on overlap."""
+    def start(self, task_id: str, brief: str, claim: Sequence[str], base: str | None = None,
+              new: Sequence[str] = ()) -> Task:
+        """Claim, isolate, and put the tool's package in. Raises ClaimRefused on overlap. `new` names files the task
+        will make, which the base does not have; the claim gets them too (`_claim_at`)."""
         if self._task_path(task_id).exists():
             try:
                 task = self.task(task_id)
@@ -1201,7 +1204,7 @@ class Flow:
         try:
             with self._task_lock(task_id):
                 inside = True
-                return self._start(task_id, brief, claim, base_commit)
+                return self._start(task_id, brief, list(claim) + list(new), base_commit, new)
         except FlowError:
             if inside:
                 raise
@@ -1211,7 +1214,7 @@ class Flow:
             raise FlowError(f"task {task_id}: another upe command is working on it, so nothing was claimed. "
                             f"{next_step(task_id, 'starting', facts)}") from None
 
-    def _start(self, task_id: str, brief: str, claim: Sequence[str], base_commit: str) -> Task:
+    def _start(self, task_id: str, brief: str, claim: Sequence[str], base_commit: str, new: Sequence[str] = ()) -> Task:
         """`start`, under the task's lock. It must not ask `situation()` or `start_facts()`: the lock reads as held
         from another handle of this process."""
         if self._task_path(task_id).exists():
@@ -1229,6 +1232,7 @@ class Flow:
             # what an earlier start left with no claim (an older version's failed clean-up, or by hand).
             raise FlowError(f"task {task_id} has no claim and no record, but its slot or its branch {branch} is "
                             f"there. {next_step(task_id, 'left-behind')}")
+        claim = self._claim_at(base_commit, claim, new)
         parked_before = {slot for slot, owner in self.workspaces.slots().items() if owner is None}
         # Read before the claim: a broken one costs nothing here. This start reads it only for a note, and a
         # start that reuses a parked slot would not need it at all; but the golden refresh after every land reads it
@@ -1263,6 +1267,45 @@ class Flow:
                 self._undo_start(task_id, ws, exc)
             raise
         return task
+
+    def _claim_at(self, base_commit: str, claim: Sequence[str], new: Sequence[str]) -> list[str]:
+        """`claim` as `start` records it: a file entry that names a folder of `base_commit` is written `entry/`, since
+        as a file entry it covers none of the folder's files. Names are matched without case, as claims are. A file
+        entry that names nothing in the base, and that `new` does not name, is refused (ClaimError): a folder the task
+        will make needs its `/`, and a file it will make goes in `new`."""
+        files = [e for e in claim if Entry(normalize(e)).is_file]
+        if not files:
+            return list(claim)
+        kinds = {}
+        for line in self._git(self.config.repo, "ls-tree", "-r", "-t", "-z", "--full-tree", base_commit).split("\0"):
+            meta, _, name = line.partition("\t")
+            if name:
+                kinds[name.lower()] = meta.split()[1]
+        made = {normalize(e) for e in new}
+        missing = [e for e in files if normalize(e) not in kinds and normalize(e) not in made]
+        if missing:
+            raise ClaimError(f"the claim names {', '.join(missing)}, which {'is' if len(missing) == 1 else 'are'} not "
+                             f"in the base {base_commit[:12]}. A folder the task will make: end it with `/`. A file it "
+                             "will make: give it with `--claim-new` instead of `--claim`. Nothing was claimed")
+        # A `.meta` claimed alone stays a file entry, even when its asset is a folder.
+        return [e.rstrip() + "/" if e in files and kinds.get(normalize(e)) == "tree"
+                and not e.strip().lower().endswith(".meta") else e for e in claim]
+
+    def _slot_or_none(self, task_id: str) -> Path | None:
+        """The task's slot, for the claims registry's read (`ClaimRegistry.slot_of`); None when the slot map does not
+        read, so a read of the claims does not stop on it."""
+        try:
+            return self.workspaces.path_of(task_id)
+        except WorkspaceError:
+            return None
+
+    def claim_overlaps(self, task_id: str | None = None, timeout: float | None = None) -> list[str]:
+        """A warning for each overlap of two tasks' claims (of `task_id`'s, if given). `start` refuses an overlap, so
+        one comes from a folder an older version claimed without `/`, which the claims' read widened
+        (`ClaimRegistry`). Both tasks run on; each may change the other's files, which their lands then meet."""
+        return [f"{a}'s claim `{ea}` overlaps {b}'s `{eb}`: an older upe stored a folder without its `/`, and both "
+                "tasks may now write there. Neither is stopped; tell the user, who may finish one first"
+                for a, ea, b, eb in self.registry.overlaps(timeout) if task_id in (None, a, b)]
 
     def _undo_start(self, task_id: str, ws, error: BaseException) -> None:
         """Take back what this `start` made: its slot, its branch (made by it: none was there before its claim),
@@ -2540,9 +2583,10 @@ class Flow:
         """Unity rewrites files of its own when it opens a project (research/05). Put back the tracked
         files the run changed outside the claim, which would stop the land, and name the new files."""
         modified, new = self._dirt(path)
-        claim = self.registry.all().get(task_id) or Claim.of(task_id, self.task(task_id).claim)
+        claim = self.registry.all().get(task_id) or self._record_claim(self.task(task_id), path)
         rewritten = sorted(modified - before[0])
         restore = unclaimed(rewritten, claim, self.config.shared)
+        because = bare_folder_notes(restore, claim)
         # In groups capped by length (a run can rewrite thousands of files). Not all or nothing: a group that
         # fails raises, after the groups before it restored theirs. What is left stays changed in the slot: the next
         # Editor command takes it as there before it (`before`), so no later run puts it back, and `land` refuses the
@@ -2570,8 +2614,14 @@ class Flow:
                                 f"`git -C \"{path}\" --literal-pathspecs restore --pathspec-file-nul "
                                 f"--pathspec-from-file=\"{listing}\"`") from None
         created = sorted(new - before[1])
-        return {"restored": restore, "new_files": created,
+        return {"restored": restore, **({"restored_because": because} if because else {}), "new_files": created,
                 "new_files_outside_claim": unclaimed(created, claim, self.config.shared)}
+
+    def _record_claim(self, task: Task, path: Path) -> Claim:
+        """The claim of `task`'s record, with each file entry that is a folder in its slot `path` read as a folder
+        (`Claim.widened`), as the claims' read widens it: a record an older version wrote can name a folder without
+        `/`. ClaimError when the record's claim does not read."""
+        return Claim.of(task.task_id, task.claim).widened(lambda e: (path / e).is_dir())
 
     # A slot's uncommitted changes, for `land` and `finish` --------
 
@@ -2581,7 +2631,7 @@ class Flow:
         (`git diff --cached`: a staged change put back on disk, `MM`, and a staged new file deleted from
         disk, `AD`, are not in the first), then `unclaimed`'s rules, as the land's claim check reads a commit (no case,
         a `.meta` of a claimed asset and a folder `.meta` on the way to one are claimed, a shared file is claimed). The
-        claim is the record's: it never changes after `start`. Doubt is inside: a record claim that does not read, or a
+        claim is the record's, read by `_record_claim`. Doubt is inside: a record claim that does not read, or a
         path `normalize` refuses (git gives none such)."""
         modified, new = self._dirt(path)
         modified |= {p for p in self._git(path, "diff", "--cached", "--name-only", "--no-renames", "-z", "HEAD").split("\0")
@@ -2589,7 +2639,7 @@ class Flow:
         if MANIFEST in modified and self._only_the_tools_manifest(path):
             modified.discard(MANIFEST)  # a task that claims it: `start` added the tool's package, not the task
         try:
-            claim: Claim | None = Claim.of(task.task_id, task.claim)
+            claim: Claim | None = self._record_claim(task, path)
         except ClaimError:
             claim = None
         allowed = Claim("shared", tuple(normalize(s) for s in self.config.shared)) if self.config.shared else None
@@ -2641,7 +2691,7 @@ class Flow:
         when the claim covers it, a folder when the claim covers it or a claimed entry lies under it. The local copies
         (`local_copies`) and the tool's own package and `.slnx` are not listed: the tool puts them there."""
         try:
-            claim = Claim.of(task.task_id, task.claim)
+            claim = self._record_claim(task, path)
         except ClaimError:
             return []
         own = [line.lstrip("/") for line in agent_package.exclude_lines(path)] + list(self.config.local_copies)
