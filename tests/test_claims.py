@@ -3,6 +3,7 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from upe.claims import (Claim, ClaimError, ClaimRefused, ClaimRegistry, bare_folder_notes, file_lock, normalize,
                         unclaimed)
@@ -242,6 +243,25 @@ class BareFolderTests(unittest.TestCase):
         with self.assertRaises(ClaimRefused) as ctx:
             self.reg.claim("gate", ["Assets/Game/Tests/Editor/Gate/"])
         self.assertEqual(ctx.exception.conflicts, {"wall": [("assets/game/tests/editor/gate/", "assets/game/tests/editor/")]})
+
+    def test_a_claim_start_resolved_is_never_widened(self):
+        # `start` keeps a folder's `.meta` claimed alone as a file entry, which `normalize` writes as the folder's
+        # name; a read must not take it for a bare folder.
+        made = self.reg.claim("wall", ["Assets/Game/Tests/Editor/Gate.meta"], resolved=True)
+        self.assertTrue(made.resolved)
+        self.assertEqual(self.reg.all()["wall"].entries, ("assets/game/tests/editor/gate",))
+        self.assertTrue(json.loads(self.reg.path.read_text())["wall"]["resolved"])
+        self.reg.claim("gate", ["Assets/Game/Tests/Editor/Gate/GateTests.cs"], resolved=True)
+        self.assertEqual(self.reg.overlaps(), [])
+
+    def test_a_read_whose_write_back_fails_still_answers_widened(self):
+        self.reg.path.write_text(json.dumps({"wall": {"entries": ["assets/game/tests/editor"]}}))
+        before = self.reg.path.read_text()
+        with mock.patch("upe.claims.write_atomic", side_effect=PermissionError("held open by another process")):
+            self.assertEqual(self.reg.all()["wall"].entries, ("assets/game/tests/editor/",))
+        self.assertEqual(self.reg.path.read_text(), before)
+        self.assertEqual(self.reg.all()["wall"].entries, ("assets/game/tests/editor/",))
+        self.assertNotEqual(self.reg.path.read_text(), before, "the next read writes it")
 
     def test_the_restore_note_names_the_bare_entry_and_its_folder_form(self):
         claim = Claim("wall", ("assets/game/bricks", "assets/game/walls.cs"))

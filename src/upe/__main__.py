@@ -142,6 +142,10 @@ def main(argv: list[str] | None = None) -> int:
                  "upe: only `editor run` takes arguments after `--`", stream=sys.stderr)
             return 2
         args.args += passed
+    if args.command == "start" and not args.claim and not args.claim_new:
+        emit(args, {"error": "start needs a --claim or a --claim-new"}, "upe: start needs a --claim or a --claim-new",
+             stream=sys.stderr)
+        return 2
     args.config = args.config or default_config()
     if args.command == "setup":
         return setup(args)
@@ -187,6 +191,8 @@ def run(flow: Flow, args: argparse.Namespace) -> int:
         task = flow.start(args.task_id, brief, args.claim, args.base, new=args.claim_new)
         path = flow.workspaces.workspace(task.task_id).path
         tests = flow.tests_answer(path)
+        # Every pair, not this task's: `start` refused any overlap with its own claim, so the pairs are other tasks',
+        # which the agent hands to the user.
         try:
             overlaps = flow.claim_overlaps(timeout=CLAIMS_WAIT)
         except ClaimError:  # the start is done; a warning that cannot be read does not undo it

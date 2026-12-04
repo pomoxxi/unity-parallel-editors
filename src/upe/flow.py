@@ -1247,7 +1247,7 @@ class Flow:
         try:
             # Inside the `try`: a Ctrl-C the instant the claim is written is undone too. No claim of this
             # id was there (checked above, under the lock), so the undo frees only this one.
-            self.registry.claim(task_id, claim, locked=True)
+            self.registry.claim(task_id, claim, locked=True, resolved=True)
             ws = self.workspaces.create(task_id, base_commit)
             agent_package.install(ws.path, self.cli, self.package_source)
             if Claim.of(task_id, claim).covers(MANIFEST):
@@ -1282,7 +1282,10 @@ class Flow:
             if name:
                 kinds[name.lower()] = meta.split()[1]
         made = {normalize(e) for e in new}
-        missing = [e for e in files if normalize(e) not in kinds and normalize(e) not in made]
+        # `normalize` drops a `.meta`, so a `.meta` is looked up as itself too: an empty folder's `.meta` is in git
+        # while the folder is not.
+        missing = [e for e in files if normalize(e) not in kinds and normalize(e) not in made
+                   and not (e.strip().lower().endswith(".meta") and normalize(e) + ".meta" in kinds)]
         if missing:
             raise ClaimError(f"the claim names {', '.join(missing)}, which {'is' if len(missing) == 1 else 'are'} not "
                              f"in the base {base_commit[:12]}. A folder the task will make: end it with `/`. A file it "
@@ -1293,10 +1296,10 @@ class Flow:
 
     def _slot_or_none(self, task_id: str) -> Path | None:
         """The task's slot, for the claims registry's read (`ClaimRegistry.slot_of`); None when the slot map does not
-        read, so a read of the claims does not stop on it."""
+        read (or another process holds it open), so a read of the claims does not stop on it."""
         try:
             return self.workspaces.path_of(task_id)
-        except WorkspaceError:
+        except (WorkspaceError, OSError):
             return None
 
     def claim_overlaps(self, task_id: str | None = None, timeout: float | None = None) -> list[str]:
@@ -1481,7 +1484,7 @@ class Flow:
         checks = CheckReport()
         checks.notes += left
         also = "".join(f". Also: {note}" for note in left)  # in the land's own answer, whatever its end
-        outside = unclaimed(changed, self.registry.all().get(task_id) or Claim.of(task_id, task.claim), self.config.shared)
+        outside = unclaimed(changed, self.registry.all().get(task_id) or self._record_claim(task, ws.path), self.config.shared)
         for path in outside:
             checks.add(path, "claim", "changed outside the task's claim; claim it, or leave it to the task that owns it")
         check_protected(changed, self.config.protected_paths, checks)
@@ -1532,7 +1535,7 @@ class Flow:
         added = [p for p in merged if p not in changed]
         check_protected(added, self.config.protected_paths, checks)
         if not report.replays:  # a builder may write outside the claim; the council sees those in the diff
-            for path in unclaimed(added, self.registry.all().get(task_id) or Claim.of(task_id, task.claim), self.config.shared):
+            for path in unclaimed(added, self.registry.all().get(task_id) or self._record_claim(task, ws.path), self.config.shared):
                 checks.add(path, "claim", "appeared in the merge, not on the branch, and outside the task's claim")
 
         # The .meta check and the GUIDs a reference may name are read from the merge's commit through git,
@@ -2620,8 +2623,10 @@ class Flow:
     def _record_claim(self, task: Task, path: Path) -> Claim:
         """The claim of `task`'s record, with each file entry that is a folder in its slot `path` read as a folder
         (`Claim.widened`), as the claims' read widens it: a record an older version wrote can name a folder without
-        `/`. ClaimError when the record's claim does not read."""
-        return Claim.of(task.task_id, task.claim).widened(lambda e: (path / e).is_dir())
+        `/`. An entry written as a `.meta` is not widened: `normalize` drops the `.meta`, and the folder it belongs to
+        was never claimed. ClaimError when the record's claim does not read."""
+        metas = {normalize(e) for e in task.claim if e.strip().lower().endswith(".meta")}
+        return Claim.of(task.task_id, task.claim).widened(lambda e: e not in metas and (path / e).is_dir())
 
     # A slot's uncommitted changes, for `land` and `finish` --------
 

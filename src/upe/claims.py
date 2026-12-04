@@ -10,8 +10,9 @@ A claim entry is one of:
 - a glob: `Assets/Prefabs/Enemy*.prefab` (`*`, `?`, `[...]`, and `**` for any depth)
 
 An entry without `/` that names a folder is a file entry, which covers none of the folder's files. `start` writes
-such an entry as `path/` when the folder is in the task's base (`Flow._start`), and the registry does the same, on
-each read, for an entry that is a folder in its task's slot (`ClaimRegistry`): claims an older version stored.
+such an entry as `path/` when the folder is in the task's base (`Flow._claim_at`), and marks the claim `resolved`.
+For a claim an older version stored, which has no mark, the registry does the same on each read, for an entry that
+is a folder in its task's slot (`ClaimRegistry`).
 
 Paths are relative to the project root, compared with forward slashes and
 case-insensitively (Windows). Claiming an asset also claims its `.meta`.
@@ -26,7 +27,7 @@ import os
 import re
 import time
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Iterable, Iterator
@@ -133,13 +134,17 @@ class Claim:
     # can be told dead: with no record and the lock free, its start is gone. A claim without it (made by an older
     # version) cannot be told, and is never freed by the tool. Written to the file only when true.
     locked: bool = False
+    # Its entries were judged against the task's base by `start` (`Flow._claim_at`), so a read leaves them as they
+    # are: a file entry here is a file, or a `.meta` claimed alone (which `normalize` wrote without its `.meta`).
+    # Written to the file only when true.
+    resolved: bool = False
 
     @classmethod
-    def of(cls, task_id: str, entries: Iterable[str], *, locked: bool = False) -> "Claim":
+    def of(cls, task_id: str, entries: Iterable[str], *, locked: bool = False, resolved: bool = False) -> "Claim":
         normalized = tuple(sorted({normalize(e) for e in entries}))
         if not normalized:
             raise ClaimError(f"task {task_id} claims nothing")
-        return cls(task_id, normalized, datetime.now(timezone.utc).isoformat(timespec="seconds"), locked)
+        return cls(task_id, normalized, datetime.now(timezone.utc).isoformat(timespec="seconds"), locked, resolved)
 
     def overlaps(self, other: "Claim") -> list[tuple[str, str]]:
         return [
@@ -156,7 +161,7 @@ class Claim:
     def widened(self, is_folder: Callable[[str], bool]) -> "Claim":
         """This claim with each file entry that `is_folder` says is a folder written as one, `entry/`."""
         entries = tuple(sorted({e + "/" if Entry(e).is_file and is_folder(e) else e for e in self.entries}))
-        return self if entries == self.entries else Claim(self.task_id, entries, self.since, self.locked)
+        return self if entries == self.entries else replace(self, entries=entries)
 
 
 def bare_folder_notes(paths: Iterable[str], claim: Claim) -> list[str]:
@@ -292,8 +297,9 @@ def lock_held(lock_path: Path) -> bool:
 class ClaimRegistry:
     """Running tasks' claims in one JSON file, changed under a file lock.
 
-    `slot_of` gives a task's slot, or None. Each read widens a file entry that is a folder in its task's slot
-    (`Claim.widened`) and writes the widened claims back, under the lock the read holds. A widened folder can overlap
+    `slot_of` gives a task's slot, or None. Each read widens a file entry of a claim not `resolved` (one an older
+    version stored) that is a folder in its task's slot (`Claim.widened`), and writes the widened claims back, under
+    the lock the read holds. A widened folder can overlap
     another task's claim, which `claim` would have refused; `overlaps` lists those, and nothing is refused or stopped.
     """
 
@@ -318,22 +324,28 @@ class ClaimRegistry:
             raise ClaimError(f"claims registry {self.path} does not read ({exc}); tell the user") from exc
         if not (isinstance(raw, dict) and all(
                 isinstance(v, dict) and isinstance(v.get("entries"), list) and all(isinstance(e, str) for e in v["entries"])
-                and isinstance(v.get("since", ""), str) and isinstance(v.get("locked", False), bool) for v in raw.values())):
+                and isinstance(v.get("since", ""), str) and isinstance(v.get("locked", False), bool)
+                and isinstance(v.get("resolved", False), bool) for v in raw.values())):
             raise ClaimError(f"claims registry {self.path} does not read (a field of the wrong kind); tell the user")
-        claims = {tid: Claim(tid, tuple(v["entries"]), v.get("since", ""), v.get("locked", False)) for tid, v in raw.items()}
+        claims = {tid: Claim(tid, tuple(v["entries"]), v.get("since", ""), v.get("locked", False), v.get("resolved", False))
+                  for tid, v in raw.items()}
         widened = {tid: self._widened(c) for tid, c in claims.items()}
         if widened != claims:
-            self._write(widened)
+            try:
+                self._write(widened)
+            except OSError:  # a read still answers; the next read widens and writes again
+                pass
         return widened
 
     def _widened(self, claim: Claim) -> Claim:
-        if self.slot_of is None or not any(Entry(e).is_file for e in claim.entries):
+        if self.slot_of is None or claim.resolved or not any(Entry(e).is_file for e in claim.entries):
             return claim
         slot = self.slot_of(claim.task_id)
         return claim if slot is None else claim.widened(lambda e: (slot / e).is_dir())
 
     def _write(self, claims: dict[str, Claim]) -> None:
-        data = {c.task_id: {"entries": list(c.entries), "since": c.since, **({"locked": True} if c.locked else {})}
+        data = {c.task_id: {"entries": list(c.entries), "since": c.since, **({"locked": True} if c.locked else {}),
+                            **({"resolved": True} if c.resolved else {})}
                 for c in claims.values()}
         write_atomic(self.path, json.dumps(data, indent=2, sort_keys=True) + "\n")
 
@@ -344,17 +356,18 @@ class ClaimRegistry:
 
     def overlaps(self, timeout: float | None = None) -> list[tuple[str, str, str, str]]:
         """Each pair of entries of two tasks that overlap, as (task, entry, other task, its entry), the tasks in
-        order of their ids. `claim` refuses an overlap, so these come from a read that widened a folder."""
+        order of their ids. `claim` refuses an overlap, so these come from a read that widened a folder of a claim an
+        older version stored."""
         claims = self.all(timeout)
         ids = sorted(claims)
         return [(a, ea, b, eb) for i, a in enumerate(ids) for b in ids[i + 1:]
                 for ea, eb in claims[a].overlaps(claims[b])]
 
-    def claim(self, task_id: str, entries: Iterable[str], *, locked: bool = False) -> Claim:
+    def claim(self, task_id: str, entries: Iterable[str], *, locked: bool = False, resolved: bool = False) -> Claim:
         """Record the claim, or raise ClaimRefused naming every overlap. Atomic. `locked`: the claim's `start` holds
-        the task's lock (see Claim.locked)."""
+        the task's lock (see Claim.locked). `resolved`: `start` judged its entries against the base (Claim.resolved)."""
         entries = list(entries)
-        new = Claim.of(task_id, entries, locked=locked)
+        new = Claim.of(task_id, entries, locked=locked, resolved=resolved)
         with self._locked():
             claims = self._read()
             if task_id in claims:

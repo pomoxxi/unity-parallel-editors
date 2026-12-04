@@ -78,6 +78,7 @@ class MainTests(unittest.TestCase):
         self.assertIn("gate's claim `assets/game/tests/editor/gate/` overlaps wall's `assets/game/tests/editor/`",
                       warnings[0])
         self.assertIn(f"upe: warning: {warnings[0]}", self.main("status")[1])
+        # A new task's claim overlaps nothing (`start` refuses that), so its answer lists the other tasks' pairs.
         task = Task("dash", "b", ["Assets/A/"], "x", "main")
         slot = Workspace("dash", self.tmp / "s9", "upe/dash")
         with mock.patch.object(cli.Flow, "start", return_value=task), \
@@ -100,6 +101,13 @@ class MainTests(unittest.TestCase):
         self.assertEqual(start.call_args.args[2], [])
         self.assertEqual(start.call_args.kwargs["new"], ["Assets/A.cs"])
         self.assertIn("--claim-new", cli.parser()._subparsers._group_actions[0].choices["start"].format_help())
+
+    def test_start_with_no_claim_is_refused_before_the_flow(self):
+        with mock.patch.object(cli.Flow, "start") as start:
+            code, out, err = self.main("--json", "start", "dash", "--brief", "b")
+        self.assertEqual(code, 2)
+        self.assertIn("--claim or a --claim-new", out + err)
+        start.assert_not_called()
 
     def test_status_lists_a_broken_record_and_shows_times(self):
         tasks = self.tmp / "work" / ".upe" / "tasks"

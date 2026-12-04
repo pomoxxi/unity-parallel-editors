@@ -421,14 +421,38 @@ class FolderClaimTests(FlowCase):
                           new=["Assets/Game/Bricks/New.bytes"])
         self.assertEqual(task.claim, ["Assets/Game/Bricks/*.asset", "Assets/Game/Made/", "Assets/Game/Bricks/New.bytes"])
 
+    def test_a_folder_meta_claimed_alone_stays_a_file_entry(self):
+        # `normalize` writes `Bricks.meta` as `assets/game/bricks`, the folder's name; neither the claims' read nor the
+        # record's must take it for the folder.
+        write(self.repo, "Assets/Game/Empty.meta", "guid: e\n")  # an empty folder's `.meta`: git has no folder
+        commit(self.repo, "an empty folder")
+        flow = self.flow()
+        task = flow.start("wall", "Wall.", ["Assets/Game/Bricks.meta", "Assets/Game/Empty.meta"])
+        self.assertEqual(task.claim, ["Assets/Game/Bricks.meta", "Assets/Game/Empty.meta"])
+        self.assertEqual(flow.registry.all()["wall"].entries, ("assets/game/bricks", "assets/game/empty"))
+        slot = flow.workspaces.workspace("wall").path
+        self.assertEqual(flow._record_claim(flow.task("wall"), slot).entries, ("assets/game/bricks", "assets/game/empty"))
+        flow.start("gate", "Gate.", ["Assets/Game/Bricks/Pack.bytes"])  # not refused: wall never claimed the folder
+        self.assertEqual(flow.claim_overlaps(), [])
+
+    def test_a_slot_map_that_cannot_be_opened_leaves_the_claims_unwidened(self):
+        flow = self.flow()
+        flow.start("wall", "Wall.", ["Assets/Game/Tests/Editor/"])
+        old = json.loads(flow.registry.path.read_text(encoding="utf-8"))
+        old["wall"] = {"entries": ["assets/game/tests/editor"]}
+        flow.registry.path.write_text(json.dumps(old), encoding="utf-8")
+        with mock.patch.object(flow.workspaces, "path_of", side_effect=PermissionError("held open")):
+            self.assertEqual(flow.registry.all()["wall"].entries, ("assets/game/tests/editor",))
+        self.assertEqual(flow.registry.all()["wall"].entries, ("assets/game/tests/editor/",))
+
     def test_a_live_bare_folder_is_widened_and_its_overlap_warned(self):
         # Claims as an older upe stored them: `start` took the folders as written, without `/`.
         flow = self.flow()
         flow.start("wall", "Wall.", ["Assets/Game/Tests/Editor/"])
         flow.start("gate", "Gate.", ["Assets/Scenes/Arena.unity"])
         old = json.loads(flow.registry.path.read_text(encoding="utf-8"))
-        old["wall"]["entries"] = ["assets/game/tests/editor"]
-        old["gate"]["entries"] = ["assets/game/tests/editor/gate"]
+        old["wall"].update(entries=["assets/game/tests/editor"], resolved=False)  # an older upe wrote no `resolved`
+        old["gate"].update(entries=["assets/game/tests/editor/gate"], resolved=False)
         flow.registry.path.write_text(json.dumps(old), encoding="utf-8")
         warnings = flow.claim_overlaps()
         self.assertEqual(len(warnings), 1)
@@ -444,7 +468,7 @@ class FolderClaimTests(FlowCase):
         flow = self.flow()
         flow.start("wall", "Wall.", ["Assets/Game/Bricks/"])
         old = json.loads(flow.registry.path.read_text(encoding="utf-8"))
-        old["wall"]["entries"] = ["assets/game/bricks"]
+        old["wall"].update(entries=["assets/game/bricks"], resolved=False)
         flow.registry.path.write_text(json.dumps(old), encoding="utf-8")
         flow.registry.slot_of = lambda task_id: None  # a read that could not find the slot, so it widens nothing
         self.unity.builder_edit = ("Assets/Game/Bricks/Pack.bytes", "v2\n")
