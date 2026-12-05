@@ -24,7 +24,10 @@ import subprocess
 from dataclasses import dataclass, field
 from enum import IntEnum
 from pathlib import Path
-from typing import Any, Callable, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Mapping, Sequence
+
+if TYPE_CHECKING:
+    from .admission import Gate
 
 
 class ExitCode(IntEnum):
@@ -127,6 +130,7 @@ class Spec:
     json: bool = True  # pass `--format json` and parse the envelope
     path_flag: str | None = None  # flag that takes the project path; None = positional or not taken
     path_positional: bool = False
+    starts_editor: bool = False  # the CLI may start an Editor: the call waits for room under the cap first
 
 
 # The one place CLI command names and flags are written down.
@@ -137,12 +141,12 @@ COMMANDS: dict[str, Spec] = {
     "auth_status": Spec(("auth", "status")),
     "editors_installed": Spec(("editors", "--installed")),
     # `unity open <path>`; --batchmode, --until-ready, --accept-upgrades are in beta.14 notes.
-    "open": Spec(("open",), path_positional=True),
+    "open": Spec(("open",), path_positional=True, starts_editor=True),
     # `unity status --project` became `--project-path` in beta.14.
     "status": Spec(("status",), path_flag="--project-path"),
     # Flags below were checked with `unity <command> --help` on beta.14 (2026-10-26).
     "close": Spec(("close",), path_positional=True),
-    "test": Spec(("test",), path_positional=True),
+    "test": Spec(("test",), path_positional=True, starts_editor=True),  # starts its own Editor
     # `unity command [--project-path P] <name> [args...]`; the args are positional.
     "command": Spec(("command",), path_flag="--project-path"),
     "pipeline_install": Spec(("pipeline", "install"), path_flag="--project-path"),
@@ -168,10 +172,12 @@ class UnityCli:
         exe: Path | str | None = None,
         runner: Runner = subprocess.run,
         default_timeout: float = 600.0,
+        gate: "Gate | None" = None,
     ) -> None:
         self.exe = Path(exe) if exe is not None else find_cli()
         self._runner = runner
         self.default_timeout = default_timeout
+        self.gate = gate  # the machine-wide cap on running Editors; None admits every call
 
     # Low level -----------------------------------------------------------
 
@@ -204,16 +210,18 @@ class UnityCli:
         else:
             env.pop("UNITY_PROJECT_PATH", None)
 
-        completed = self._runner(
-            argv,
-            cwd=project,
-            env=env,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout if timeout is not None else self.default_timeout,
-        )
+        timeout = timeout if timeout is not None else self.default_timeout
+
+        def launch():
+            return self._runner(argv, cwd=project, env=env, capture_output=True, text=True, encoding="utf-8",
+                                errors="replace", timeout=timeout)
+
+        if spec.starts_editor and self.gate is not None and project is not None:
+            # `open` returns with its Editor still running: from then on the live Editor counts in its place.
+            with self.gate.hold(project, f"unity {operation}", timeout):
+                completed = launch()
+        else:
+            completed = launch()
         stdout = completed.stdout or ""
         return CliResult(
             argv=tuple(argv),

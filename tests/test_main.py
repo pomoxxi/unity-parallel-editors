@@ -4,12 +4,14 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
 from upe import __main__ as cli
+from upe.admission import Entry, Proc, Snapshot, State
 from upe.flow import Outcome
 
 
@@ -33,8 +35,22 @@ class MainTests(unittest.TestCase):
         return code, out.getvalue(), err.getvalue()
 
     def test_status_as_json(self):
-        code, out, _ = self.main("--json", "status")
-        self.assertEqual((code, json.loads(out)), (0, {"tasks": []}))
+        with mock.patch("upe.admission.snapshot", return_value=Snapshot((), ())):
+            code, out, _ = self.main("--json", "status")
+        self.assertEqual((code, json.loads(out)), (0, {"tasks": [], "editors": {
+            "limit": 3, "in_use": 0, "running": 0, "reserved": 0, "waiting": []}}))
+
+    def test_status_shows_the_editors_in_use_and_the_launches_queued(self):
+        now = time.time()
+        State([Entry("r", os.getpid(), None, "C:/work/slots/s1", "batch Editor", now, expires=now + 600)],
+              [Entry("w", os.getpid(), None, "C:/work/slots/s2", "unity test", now, order=2, seen=now)], 3).save(
+            self.tmp / "work" / ".upe" / "editors.json")
+        gui = Proc(10, 1, "Unity.exe", "C:\\work\\Unity\\Editor\\Unity.exe", '"x" -projectPath "C:/work/game"')
+        with mock.patch("upe.admission.snapshot", return_value=Snapshot((), (gui,))):
+            code, out, _ = self.main("status")
+        self.assertEqual(code, 0)
+        self.assertIn("Unity Editors: 2 of 3 in use (max_concurrent_editors; 1 running, the user's own included, "
+                      "1 reserved by upe); 1 queued: unity test", out)
 
     def test_status_of_one_task(self):
         tasks = self.tmp / "work" / ".upe" / "tasks"
@@ -214,7 +230,7 @@ class MainTests(unittest.TestCase):
 
     def test_json_may_come_after_the_subcommand(self):
         code, out, _ = self.main("status", "--json")
-        self.assertEqual((code, json.loads(out)), (0, {"tasks": []}))
+        self.assertEqual((code, json.loads(out)["tasks"]), (0, []))
 
     def test_errors_as_json(self):
         code, _, err = self.main("--json", "verdict", "../claims", "--member", "m", "--file", str(self.config))

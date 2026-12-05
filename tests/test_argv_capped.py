@@ -88,6 +88,7 @@ ENTRIES = {
                                                                                 "characters, counted length + 3", None),
     # Not a command line.
     ("__main__.py", "main", "(a for a in argv if a != '--json')"): (NOT_A_COMMAND, "argparse's own list", None),
+    ("admission.py", "Gate._queue", "state.reservations"): (NOT_A_COMMAND, "a list given to `in_use`", None),
     ("__main__.py", "_said", "getattr(exc, '__notes__', ())"): (NOT_A_COMMAND, "a message", None),
     ("__main__.py", "install_skill", "f' --config \"{Path(config).resolve()}\"'"): (NOT_A_COMMAND, "a string added "
                                                                                      "to a string", None),

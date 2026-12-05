@@ -46,6 +46,14 @@ job_workers = 4
 # `upe prune`. Leave unset for no cap.
 # max_slots = 4
 
+# Unity Editors running at once on this machine, GUI and batch mode together, the user's own
+# Editors included. Unity's Editor Software Terms allow a seat at most 3 on one computer.
+# max_slots caps checkouts on disk, not running Editors: this caps the Editors. A launch with
+# no room waits its turn (a --detach job's `queued` and `upe status` show it) instead of failing.
+# An Editor's Asset Import Workers and the `unity` CLI are not Editors and do not count.
+# Default 3; 0 turns the cap off.
+max_concurrent_editors = 3
+
 # Optional dedicated slot pools: maps a pool name to exact slot names reserved for it.
 # Tasks started with `--pool <name>` may ONLY take those slots; tasks without `--pool`
 # never touch them and cannot starve them.

@@ -29,7 +29,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
-from . import agent_package
+from . import admission, agent_package
 from .checks import (
     PROTECTED, CheckReport, TestRun, check_case_duplicates, check_protected, check_tool_namespace, class_of, confirm_failures,
     HOOK_PATTERN, LOAD_PATTERN, LOAD_SUFFIXES, META_GUID, OPEN_EXISTING_HOOK, OPEN_EXISTING_LOAD, OPEN_HOOK_BASE,
@@ -541,6 +541,8 @@ class Config:
     yaml_merge: Path | None = None  # else the one beside the Editor
     job_workers: int | None = 4
     max_slots: int | None = None  # cap total slots on disk; None leaves it unbounded
+    # Unity Editors running at once on this machine, the user's own included (admission.py); 0 turns the cap off.
+    max_concurrent_editors: int = admission.DEFAULT_LIMIT
     slot_pools: dict[str, tuple[str, ...]] = field(default_factory=dict)  # pool name -> reserved slot names
     council_effort: str = "medium"  # the effort council members are started at; `land` says so (decision 12)
     # The CPU priority of everything the tool runs: "below_normal" gives way to the user's own programs.
@@ -590,6 +592,7 @@ class Config:
             yaml_merge=p("yaml_merge"),
             job_workers=data.get("job_workers", 4),
             max_slots=_optional_pos_int(path, data, "max_slots"),
+            max_concurrent_editors=_editor_cap(path, data),
             slot_pools=_slot_pools(path, data),
             council_effort=data.get("council_effort", "medium"),
             editor_priority=editor_priority,
@@ -701,6 +704,9 @@ class Flow:
         )
         self._cli = cli
         self._editor = editor
+        self._queued: Callable[[dict | None], None] = lambda info: None  # __main__ writes it into a job's record
+        self.editor_gate = admission.Gate(self.state_dir, config.max_concurrent_editors, editor_exe=config.unity_editor,
+                                          cli_exe=config.unity_cli, on_wait=self._editor_queue)
         self.package_source = package_source
         self._runner = runner
 
@@ -710,7 +716,7 @@ class Flow:
     @property
     def cli(self) -> UnityCli:
         if self._cli is None:
-            self._cli = UnityCli(self.config.unity_cli or find_cli())
+            self._cli = UnityCli(self.config.unity_cli or find_cli(), gate=self.editor_gate)
             self._cli.check_version()
         return self._cli
 
@@ -722,8 +728,14 @@ class Flow:
     def editor(self) -> Editor:
         if self._editor is None:
             exe = self.config.unity_editor or find_editor(self.config.repo)
-            self._editor = Editor(exe, job_workers=self.config.job_workers)
+            self._editor = Editor(exe, job_workers=self.config.job_workers, gate=self.editor_gate)
         return self._editor
+
+    def _editor_queue(self, info: dict | None) -> None:
+        """A launch waits for room under max_concurrent_editors (`info`), or got it after waiting (None)."""
+        if info is not None:
+            self._say(info["message"])
+        self._queued(info)
 
     # Records -------------------------------------------------------------
 
@@ -3257,6 +3269,13 @@ def _flag(path: Path, data: dict, key: str, default: bool) -> bool:
     value = data.get(key, default)
     if not isinstance(value, bool):
         raise FlowError(f"{path}: {key} must be true or false, without quotes")
+    return value
+
+
+def _editor_cap(path: Path, data: dict) -> int:
+    value = data.get("max_concurrent_editors", admission.DEFAULT_LIMIT)
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise FlowError(f"{path}: max_concurrent_editors must be an integer of 0 or more (0 turns the cap off)")
     return value
 
 
