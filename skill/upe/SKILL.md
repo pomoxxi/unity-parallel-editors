@@ -39,15 +39,15 @@ That is the installed tool. Never run `python -m upe` from inside a worktree: a 
    git -c core.quotepath=off -C {{REPO}} ls-tree -r --name-only {{TARGET}} -- '<folder>/'
    ```
 
-   Claim only paths it lists, or new files and folders under a folder it lists.
+   Claim only paths it lists, or new files and folders under a folder it lists. End a folder with `/`; a folder the target has gets the `/` anyway. `start` refuses a path the target does not have: end a new folder with `/`, and give a new file with `--claim-new` instead of `--claim`.
 
    ```
-   {{UPE}} --json start <task> --brief "<one paragraph: what and why>" --claim Assets/Path/To/Feature/ --claim Assets/Scenes/Level.unity
+   {{UPE}} --json start <task> --brief "<one paragraph: what and why>" --claim Assets/Path/To/Feature/ --claim Assets/Scenes/Level.unity --claim-new Assets/Path/To/NewThing.cs
    ```
 
    The answer's `tests` says the same again: the `folders` named in `upe.toml`, or, with none named, `find`, a git command that lists the files in the folders named Test or Tests in your slot; run it as printed.
 
-   If the claim overlaps another agent's, it is refused with their task and paths: pick other paths, or wait. A claim is freed when its task lands or is finished; `{{UPE}} --json status <their task>` shows where it is, and there is no other way to wait than to check it now and then (every 10 minutes is enough) and `start` again. If it landed, you start from its result, so nothing of theirs needs merging. The answer names your `slot` (a folder) and your branch `upe/<task>`. From now on, work in the slot folder.
+   If the claim overlaps another agent's, it is refused with their task and paths: pick other paths, or wait. A claim is freed when its task lands or is finished; `{{UPE}} --json status <their task>` shows where it is, and there is no other way to wait than to check it now and then (every 10 minutes is enough) and `start` again. If it landed, you start from its result, so nothing of theirs needs merging. The answer names your `slot` (a folder) and your branch `upe/<task>`. From now on, work in the slot folder. A `claim_overlaps` in the answer (or in the `status` list) means two running tasks may write the same files, because an older `upe` stored a folder of one claim without its `/`; neither task is stopped. Tell the user, who may want one finished first.
 
 2. **Work and commit** in the slot, on `upe/<task>`. If the project has a pre-commit hook, keep it passing. If what the brief asks for is already there when you start (another task or a person did it), make no commit and do not land: run `{{UPE}} --json finish <task>` to free the slot and the claim, and tell the user what you found.
 
@@ -62,7 +62,7 @@ That is the installed tool. Never run `python -m upe` from inside a worktree: a 
 
    `editor run` quits Unity when the method returns. Give `--no-quit` only for a method that enters Play mode and ends the Editor itself with `EditorApplication.Exit`: without it, Play never starts. Put `--no-quit` before `--`; after `--` it is refused. Such a run outlasts a shell call, and a `upe` killed in the foreground leaves Unity holding your slot, so run it with `--detach` (`{{UPE}} --json --detach editor run <task> My.Tool.Method --no-quit`) and wait with `{{UPE}} --json job <id> --wait`. A run past 3600 s (`time_limit_s`) is ended with every process it started; then `timed_out` is true and `exit_code` is null. The answer's `quit` says whether `-quit` was passed.
 
-   Opening the project makes Unity rewrite some files of its own. After `editor test` and `editor run`, the tool puts back the tracked files the run changed outside your claim (`restored`) and lists the files the run made (`new_files`). Commit the ones inside your claim, such as the `.meta` of a new script, which Unity writes the first time it sees the file. Delete any in `new_files_outside_claim`.
+   Opening the project makes Unity rewrite some files of its own. After `editor test` and `editor run`, the tool puts back the tracked files the run changed outside your claim (`restored`; `restored_because` says when a claimed path names a folder as a file) and lists the files the run made (`new_files`). Commit the ones inside your claim, such as the `.meta` of a new script, which Unity writes the first time it sees the file. Delete any in `new_files_outside_claim`.
 
    Before heavy work (playmode, rendering, lighting, building), say so, and say when it ends, so the judge gives you the CPU first:
 

@@ -3,8 +3,10 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
+from unittest import mock
 
-from upe.claims import Claim, ClaimError, ClaimRefused, ClaimRegistry, file_lock, normalize, unclaimed
+from upe.claims import (Claim, ClaimError, ClaimRefused, ClaimRegistry, bare_folder_notes, file_lock, normalize,
+                        unclaimed)
 
 
 def overlaps(a, b):
@@ -193,6 +195,81 @@ class RegistryTests(unittest.TestCase):
                 with self.assertRaises(ClaimError) as ctx:
                     self.reg.all()
                 self.assertIn("does not read", str(ctx.exception))
+
+
+class BareFolderTests(unittest.TestCase):
+    """An entry without `/` is a file entry, so one that names a folder covers none of the folder's files."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmp.name)
+        self.slots = {"wall": self.tmp / "s1", "gate": self.tmp / "s2"}
+        for slot in self.slots.values():
+            (slot / "Assets/Game/Tests/Editor/Gate").mkdir(parents=True)
+            (slot / "Assets/Game/Tests/Editor/WallTests.cs").write_text("")
+        self.reg = ClaimRegistry(self.tmp / "claims.json", slot_of=self.slots.get)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def test_a_read_widens_a_live_bare_folder_writes_it_back_and_reports_the_overlap(self):
+        # As an older upe stored them: two folders without `/`, one inside the other, and a file entry.
+        old = {"wall": {"entries": ["assets/game/tests/editor", "assets/game/tests/editor/walltests.cs"],
+                        "since": "2026-01-01T00:00:00+00:00", "locked": True},
+               "gate": {"entries": ["assets/game/tests/editor/gate"], "since": "2026-01-02T00:00:00+00:00",
+                        "locked": True}}
+        self.reg.path.write_text(json.dumps(old))
+        claims = self.reg.all()
+        self.assertEqual(claims["wall"].entries, ("assets/game/tests/editor/", "assets/game/tests/editor/walltests.cs"))
+        self.assertEqual(claims["gate"].entries, ("assets/game/tests/editor/gate/",))
+        self.assertEqual((claims["wall"].since, claims["wall"].locked), ("2026-01-01T00:00:00+00:00", True))
+        self.assertTrue(claims["wall"].covers("Assets/Game/Tests/Editor/New.cs"))
+        written = json.loads(self.reg.path.read_text())
+        self.assertEqual(written["gate"]["entries"], ["assets/game/tests/editor/gate/"])
+        self.assertEqual(self.reg.overlaps(), [("gate", "assets/game/tests/editor/gate/", "wall",
+                                                "assets/game/tests/editor/")])
+
+    def test_a_bare_entry_that_is_no_folder_in_the_slot_is_kept(self):
+        self.reg.path.write_text(json.dumps({"wall": {"entries": ["assets/game/tests/editor/walltests.cs", "assets/new"]},
+                                             "ghost": {"entries": ["assets/game/tests/editor"]}}))  # ghost: no slot
+        before = self.reg.path.read_text()
+        self.assertEqual(self.reg.all()["wall"].entries, ("assets/game/tests/editor/walltests.cs", "assets/new"))
+        self.assertEqual(self.reg.all()["ghost"].entries, ("assets/game/tests/editor",))
+        self.assertEqual(self.reg.path.read_text(), before, "nothing widened, nothing written")
+        self.assertEqual(self.reg.overlaps(), [])
+
+    def test_a_new_claim_is_judged_against_the_widened_folder(self):
+        self.reg.path.write_text(json.dumps({"wall": {"entries": ["assets/game/tests/editor"]}}))
+        with self.assertRaises(ClaimRefused) as ctx:
+            self.reg.claim("gate", ["Assets/Game/Tests/Editor/Gate/"])
+        self.assertEqual(ctx.exception.conflicts, {"wall": [("assets/game/tests/editor/gate/", "assets/game/tests/editor/")]})
+
+    def test_a_claim_start_resolved_is_never_widened(self):
+        # `start` keeps a folder's `.meta` claimed alone as a file entry, which `normalize` writes as the folder's
+        # name; a read must not take it for a bare folder.
+        made = self.reg.claim("wall", ["Assets/Game/Tests/Editor/Gate.meta"], resolved=True)
+        self.assertTrue(made.resolved)
+        self.assertEqual(self.reg.all()["wall"].entries, ("assets/game/tests/editor/gate",))
+        self.assertTrue(json.loads(self.reg.path.read_text())["wall"]["resolved"])
+        self.reg.claim("gate", ["Assets/Game/Tests/Editor/Gate/GateTests.cs"], resolved=True)
+        self.assertEqual(self.reg.overlaps(), [])
+
+    def test_a_read_whose_write_back_fails_still_answers_widened(self):
+        self.reg.path.write_text(json.dumps({"wall": {"entries": ["assets/game/tests/editor"]}}))
+        before = self.reg.path.read_text()
+        with mock.patch("upe.claims.write_atomic", side_effect=PermissionError("held open by another process")):
+            self.assertEqual(self.reg.all()["wall"].entries, ("assets/game/tests/editor/",))
+        self.assertEqual(self.reg.path.read_text(), before)
+        self.assertEqual(self.reg.all()["wall"].entries, ("assets/game/tests/editor/",))
+        self.assertNotEqual(self.reg.path.read_text(), before, "the next read writes it")
+
+    def test_the_restore_note_names_the_bare_entry_and_its_folder_form(self):
+        claim = Claim("wall", ("assets/game/bricks", "assets/game/walls.cs"))
+        notes = bare_folder_notes(["Assets/Game/Bricks/Pack.bytes", "Assets/Game/Bricks/pack.txt",
+                                   "Assets/Scenes/Arena.unity"], claim)
+        self.assertEqual(notes, ["your claim names `assets/game/bricks` as a file; `assets/game/bricks/` would "
+                                 "cover Assets/Game/Bricks/Pack.bytes, Assets/Game/Bricks/pack.txt"])
+        self.assertEqual(bare_folder_notes(["Assets/Scenes/Arena.unity"], claim), [])
 
 
 if __name__ == "__main__":

@@ -156,7 +156,7 @@ class Sweep(test_flow.SceneCheckCase):
         git(wt, "mv", "Assets/Art/Moved.png", "Assets/F/Moved.png")
         git(wt, "mv", "Assets/Art/Moved.png.meta", "Assets/F/Moved.png.meta")
         commit(wt, "fx work")
-        flow.start("nx", "Named.", ["Assets/Art/Gone.png"])
+        flow.start("nx", "Named.", [], new=["Assets/Art/Gone.png"])  # a file the base does not have
         asset(flow.workspaces.workspace("nx").path, "Assets/Art/Gone.png", "png")
         commit(flow.workspaces.workspace("nx").path, "nx work")
         # A copy of a changed file and a rename under the non-ASCII folder, so the diff reads (`_changed`,
@@ -164,7 +164,8 @@ class Sweep(test_flow.SceneCheckCase):
         # A branch of its own: in `nx` they would make the plan before the merge a full one too, so `nx` would no
         # longer take the run on the target after the merge (`_candidate_at`), whose read the pathspec states must
         # reach.
-        flow.start("rx", "Renames and copies.", ["Assets/Art/Old.png", "Assets/Art/Old copy.png", "Assets/Ä b/"])
+        flow.start("rx", "Renames and copies.", ["Assets/Art/Old.png", "Assets/Ä b/"],
+                   new=["Assets/Art/Old copy.png"])
         wt = flow.workspaces.workspace("rx").path
         asset(wt, "Assets/Art/Old copy.png", "png texture of the old asset\n" * 4)
         write(wt, "Assets/Art/Old.png", "png texture of the old asset\n" * 4 + "changed\n")
