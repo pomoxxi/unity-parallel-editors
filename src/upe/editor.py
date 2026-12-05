@@ -15,9 +15,12 @@ import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Mapping, Sequence
+from typing import TYPE_CHECKING, Callable, Mapping, Sequence
 
 from .workspace import lock_state
+
+if TYPE_CHECKING:
+    from .admission import Gate
 
 Runner = Callable[..., subprocess.CompletedProcess]
 
@@ -153,10 +156,11 @@ class EditorRun:
 
 
 class Editor:
-    def __init__(self, exe: Path | str, runner: Runner = run_tree, job_workers: int | None = 4):
+    def __init__(self, exe: Path | str, runner: Runner = run_tree, job_workers: int | None = 4, gate: "Gate | None" = None):
         self.exe = Path(exe)
         self._runner = runner
         self.job_workers = job_workers  # caps threads per Editor when several run at once
+        self.gate = gate  # the machine-wide cap on running Editors; None admits every run
 
     def batch(
         self,
@@ -181,8 +185,16 @@ class Editor:
         if quit:
             argv.append("-quit")
         # No output pipes: Unity writes to -logFile, and a pipe a child of the Editor keeps open would hold the wait.
-        completed = self._runner(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                 timeout=timeout)
+        def launch():
+            return self._runner(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                timeout=timeout)
+
+        if self.gate is None:
+            completed = launch()
+        else:
+            # The wait for the Editor to be gone after a kill (`run_tree`) is inside the hold too.
+            with self.gate.hold(project, "batch Editor", timeout + KILL_WAIT_S):
+                completed = launch()
         return EditorRun(tuple(argv), completed.returncode, log)
 
     def execute_method(

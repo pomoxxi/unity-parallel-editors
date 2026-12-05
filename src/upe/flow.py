@@ -29,7 +29,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
-from . import agent_package
+from . import admission, agent_package
 from .checks import (
     PROTECTED, CheckReport, TestRun, check_case_duplicates, check_protected, check_tool_namespace, class_of, confirm_failures,
     HOOK_PATTERN, LOAD_PATTERN, LOAD_SUFFIXES, META_GUID, OPEN_EXISTING_HOOK, OPEN_EXISTING_LOAD, OPEN_HOOK_BASE,
@@ -88,6 +88,7 @@ class Land:
     # command that holds the lock and has not yet written its own entry would not have written.
     since_sure: bool = True
     limit_s: int | None = None  # past this, a land that still runs is told to the user
+    queued_s: int = 0  # how long its job has waited for room under max_concurrent_editors, which `limit_s` holds
     over: bool = False  # it has run longer than `limit_s`, counted from `since`
     log: str = ""  # the job's log, when there is one
     later_job: str = ""  # a land job of the task made after this land started, which ended before writing its entry
@@ -145,7 +146,9 @@ JOB_CLOCK_SKEW_S = 5
 # it reads its merge, after the limit is fixed. On a test project of about 17,000 tracked files a scene check splits
 # only when a land changes more than about 300 scenes and prefabs, and its whole test suite (about 150 test files) is
 # one class list. It is counted from the newest "land started", which each try writes again (with a job, the newer of
-# that and the job's start).
+# that and the job's start). A wait for room under max_concurrent_editors is not in it: a land's job writes how long it
+# has waited (`queued_s`), and `_bounded` adds that. Not added: the waits of a land with no job, and the time a land
+# waits on another land's baseline run while that other land is the one waiting for room.
 LAND_SLACK_S = 1800
 TEST_RUN_SLACK_S = 300  # what `run_tests` gives a run past its tries' `test_timeout_s` (checks.py)
 BASELINE_WAIT_SLACK_S = 900  # what `_test_baseline` waits past `test_timeout_s` for another land's baseline run
@@ -541,6 +544,9 @@ class Config:
     yaml_merge: Path | None = None  # else the one beside the Editor
     job_workers: int | None = 4
     max_slots: int | None = None  # cap total slots on disk; None leaves it unbounded
+    # Unity Editors running at once on this machine, the user's own included (admission.py); 0 turns the cap off.
+    max_concurrent_editors: int = admission.DEFAULT_LIMIT
+    slot_pools: dict[str, tuple[str, ...]] = field(default_factory=dict)  # pool name -> reserved slot names
     council_effort: str = "medium"  # the effort council members are started at; `land` says so (decision 12)
     # The CPU priority of everything the tool runs: "below_normal" gives way to the user's own programs.
     editor_priority: str = "below_normal"
@@ -589,6 +595,8 @@ class Config:
             yaml_merge=p("yaml_merge"),
             job_workers=data.get("job_workers", 4),
             max_slots=_optional_pos_int(path, data, "max_slots"),
+            max_concurrent_editors=_editor_cap(path, data),
+            slot_pools=_slot_pools(path, data),
             council_effort=data.get("council_effort", "medium"),
             editor_priority=editor_priority,
             refresh_golden_after_land=bool(data.get("refresh_golden_after_land", True)),
@@ -689,6 +697,7 @@ class Flow:
         self.workspaces = workspaces or Workspaces(
             config.repo, config.root, config.golden, runner=runner,
             local_copies=config.local_copies, max_slots=config.max_slots,
+            slot_pools=config.slot_pools,
         )
         self.merger = merger or Merger(
             config.repo,
@@ -698,6 +707,11 @@ class Flow:
         )
         self._cli = cli
         self._editor = editor
+        self._queued: Callable[[dict | None], None] = lambda info: None  # __main__ writes it into a job's record
+        self._queued_before = 0.0  # seconds this process waited for an Editor in the waits that have ended
+        self._queued_now = 0.0  # seconds it has waited in the wait it is in
+        self.editor_gate = admission.Gate(self.state_dir, config.max_concurrent_editors, editor_exe=config.unity_editor,
+                                          cli_exe=config.unity_cli, on_wait=self._editor_queue)
         self.package_source = package_source
         self._runner = runner
 
@@ -707,7 +721,7 @@ class Flow:
     @property
     def cli(self) -> UnityCli:
         if self._cli is None:
-            self._cli = UnityCli(self.config.unity_cli or find_cli())
+            self._cli = UnityCli(self.config.unity_cli or find_cli(), gate=self.editor_gate)
             self._cli.check_version()
         return self._cli
 
@@ -719,8 +733,22 @@ class Flow:
     def editor(self) -> Editor:
         if self._editor is None:
             exe = self.config.unity_editor or find_editor(self.config.repo)
-            self._editor = Editor(exe, job_workers=self.config.job_workers)
+            self._editor = Editor(exe, job_workers=self.config.job_workers, gate=self.editor_gate)
         return self._editor
+
+    def _editor_queue(self, info: dict | None) -> None:
+        """A launch waits for room under max_concurrent_editors (`info`), or its wait ended (None)."""
+        if info is not None:
+            self._say(info["message"])
+            self._queued_now = float(info.get("waited_s", 0))
+        else:
+            self._queued_before, self._queued_now = self._queued_before + self._queued_now, 0.0
+        self._queued(info)
+
+    @property
+    def queued_s(self) -> float:
+        """Every second this process has waited for room for an Editor, as far as the gate has told it."""
+        return self._queued_before + self._queued_now
 
     # Records -------------------------------------------------------------
 
@@ -836,7 +864,9 @@ class Flow:
                 missing = True
             return {"job": job_id, "job_record": "missing" if missing else "unreadable"}
         exit_code = record.get("exit_code")
+        queued_s = record.get("queued_s")
         return {"job": job_id, "job_state": str(record.get("state", "")),
+                "queued_s": queued_s if isinstance(queued_s, int) and not isinstance(queued_s, bool) and queued_s > 0 else 0,
                 "exit_code": exit_code if isinstance(exit_code, int) else None,
                 "log": record["log"] if isinstance(record.get("log"), str) else ""}
 
@@ -850,7 +880,9 @@ class Flow:
     def _bounded(self, land: Land, since: datetime | None, *, sure: bool = True, limit_s: int | None = None) -> Land:
         """`land` with its limit (a land's, unless `limit_s`), and its start when known. A start in the future (the
         clock set back since) is not one the agent or the tool can count from: it is left out, as one not known."""
-        land.limit_s = limit_s or self.land_limit_s()
+        # A wait for room under max_concurrent_editors is not the land running long: its job's record says how long
+        # it has waited, and the limit grows by that. A land with no job has no record, so its waits are not known.
+        land.limit_s = (limit_s or self.land_limit_s()) + land.queued_s
         if since is not None and (_now() - since).total_seconds() >= -JOB_CLOCK_SKEW_S:
             land.since = since.isoformat(timespec="seconds")
             land.since_sure = sure
@@ -1174,9 +1206,14 @@ class Flow:
     # Start ---------------------------------------------------------------
 
     def start(self, task_id: str, brief: str, claim: Sequence[str], base: str | None = None,
-              new: Sequence[str] = ()) -> Task:
+              new: Sequence[str] = (), pool: str | None = None) -> Task:
         """Claim, isolate, and put the tool's package in. Raises ClaimRefused on overlap. `new` names files the task
-        will make, which the base does not have; the claim gets them too (`_claim_at`)."""
+        will make, which the base does not have; the claim gets them too (`_claim_at`). `pool` limits the slot to
+        those reserved for that named pool in upe.toml [slot_pools]."""
+        pools = getattr(self.workspaces, "slot_pools", {})
+        if pool is not None and pool not in pools:  # before anything is claimed
+            raise FlowError(f"unknown slot pool {pool!r} (pools in upe.toml [slot_pools]: "
+                            f"{', '.join(sorted(pools)) or 'none'}); nothing was claimed")
         if self._task_path(task_id).exists():
             try:
                 task = self.task(task_id)
@@ -1204,7 +1241,7 @@ class Flow:
         try:
             with self._task_lock(task_id):
                 inside = True
-                return self._start(task_id, brief, list(claim) + list(new), base_commit, new)
+                return self._start(task_id, brief, list(claim) + list(new), base_commit, new, pool=pool)
         except FlowError:
             if inside:
                 raise
@@ -1214,7 +1251,8 @@ class Flow:
             raise FlowError(f"task {task_id}: another upe command is working on it, so nothing was claimed. "
                             f"{next_step(task_id, 'starting', facts)}") from None
 
-    def _start(self, task_id: str, brief: str, claim: Sequence[str], base_commit: str, new: Sequence[str] = ()) -> Task:
+    def _start(self, task_id: str, brief: str, claim: Sequence[str], base_commit: str, new: Sequence[str] = (),
+               pool: str | None = None) -> Task:
         """`start`, under the task's lock. It must not ask `situation()` or `start_facts()`: the lock reads as held
         from another handle of this process."""
         if self._task_path(task_id).exists():
@@ -1248,7 +1286,7 @@ class Flow:
             # Inside the `try`: a Ctrl-C the instant the claim is written is undone too. No claim of this
             # id was there (checked above, under the lock), so the undo frees only this one.
             self.registry.claim(task_id, claim, locked=True, resolved=True)
-            ws = self.workspaces.create(task_id, base_commit)
+            ws = self.workspaces.create(task_id, base_commit, pool=pool)
             agent_package.install(ws.path, self.cli, self.package_source)
             if Claim.of(task_id, claim).covers(MANIFEST):
                 agent_package.allow_manifest_edits(ws.path)
@@ -2202,7 +2240,12 @@ class Flow:
         Two lands on one target commit run it once: the second waits for the first's result."""
         commit = self._git(worktree, "rev-parse", "HEAD").strip()
         cache = self.kept.path(commit)
-        wait = self.config.test_timeout_s + BASELINE_WAIT_SLACK_S  # counted in `land_limit_s`
+        # The first part is counted in `land_limit_s`. The lock's holder may itself wait for room under
+        # max_concurrent_editors before its run begins, for as long as the gate lets a launch wait, so this wait
+        # is longer by that much while the cap is on: a second land waits, as the first does, and is not refused.
+        wait = self.config.test_timeout_s + BASELINE_WAIT_SLACK_S
+        if self.editor_gate.limit > 0:
+            wait += self.editor_gate.queue_limit_s
         with file_lock(cache.with_suffix(".lock"), FlowError, timeout=wait, what=f"the test baseline for {commit[:12]}"):
             known = self.kept.get(commit)
             if known is not None:
@@ -3255,6 +3298,13 @@ def _flag(path: Path, data: dict, key: str, default: bool) -> bool:
     return value
 
 
+def _editor_cap(path: Path, data: dict) -> int:
+    value = data.get("max_concurrent_editors", admission.DEFAULT_LIMIT)
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise FlowError(f"{path}: max_concurrent_editors must be an integer of 0 or more (0 turns the cap off)")
+    return value
+
+
 def _optional_pos_int(path: Path, data: dict, key: str) -> int | None:
     value = data.get(key)
     if value is None:
@@ -3262,6 +3312,20 @@ def _optional_pos_int(path: Path, data: dict, key: str) -> int | None:
     if isinstance(value, bool) or not isinstance(value, int) or value < 1:
         raise FlowError(f"{path}: {key} must be an integer of 1 or more")
     return value
+
+
+def _slot_pools(path: Path, data: dict) -> dict[str, tuple[str, ...]]:
+    raw = data.get("slot_pools")
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise FlowError(f"{path}: slot_pools must be a table of pool names to slot lists")
+    pools: dict[str, tuple[str, ...]] = {}
+    for name, slots in raw.items():
+        if not isinstance(slots, list) or not slots or not all(isinstance(s, str) for s in slots):
+            raise FlowError(f"{path}: slot_pools.{name} must be a non-empty list of slot names (e.g. [\"s1\"])")
+        pools[name] = tuple(slots)
+    return pools
 
 
 def _under(path: Path, folder: Path) -> bool:

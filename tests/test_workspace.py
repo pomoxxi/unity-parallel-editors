@@ -571,5 +571,60 @@ class RobocopyExitCodes(Base):
             ws.robocopy(self.golden / "Library", self.tmp / "out")
 
 
+class SlotPoolTests(Base):
+    def test_pool_uses_only_its_reserved_slot_and_refuses_when_busy(self):
+        ws = Workspaces(
+            self.repo, self.tmp / "wt", self.golden, robocopy_threads=2,
+            max_slots=3, slot_pools={"long-runs": ["s1"]},
+        )
+        # Default task skips reserved s1 and gets s2
+        d1 = ws.create("demo-1")
+        self.assertEqual(d1.path.name, "s2")
+        # Default second task gets s3
+        d2 = ws.create("demo-2")
+        self.assertEqual(d2.path.name, "s3")
+        # Default third task is refused (s1 is reserved for long-runs, never stolen)
+        with self.assertRaises(WorkspaceError) as ctx:
+            ws.create("demo-3")
+        self.assertIn("reserved", str(ctx.exception))
+
+        # Pool task takes its dedicated s1
+        c1 = ws.create("long-1", pool="long-runs")
+        self.assertEqual(c1.path.name, "s1")
+        # Even when a default slot is parked, a second pool task refuses and NEVER steals s2
+        ws.remove("demo-1")
+        with self.assertRaises(WorkspaceError) as ctx2:
+            ws.create("long-2", pool="long-runs")
+        self.assertIn("long-runs", str(ctx2.exception))
+        # Finishing long-1 parks s1; default tasks still skip s1, and pool task reuses s1
+        ws.remove("long-1")
+        d3 = ws.create("demo-3")
+        self.assertEqual(d3.path.name, "s2")
+        c2 = ws.create("long-2", pool="long-runs")
+        self.assertEqual(c2.path.name, "s1")
+
+    def test_pool_validation_and_prune_protection(self):
+        with self.assertRaises(WorkspaceError):
+            Workspaces(self.repo, self.tmp / "wt", self.golden, slot_pools={"a": ["s1"], "b": ["s1"]})
+        with self.assertRaises(WorkspaceError):
+            Workspaces(self.repo, self.tmp / "wt", self.golden, slot_pools={"a": ["bad"]})
+        ws = Workspaces(
+            self.repo, self.tmp / "wt", self.golden, robocopy_threads=2,
+            slot_pools={"long-runs": ["s1"]},
+        )
+        with self.assertRaises(WorkspaceError):
+            ws.create("t1", pool="nonexistent")
+        c1 = ws.create("long-1", pool="long-runs")
+        d1 = ws.create("demo-1")
+        ws.remove("long-1")
+        ws.remove("demo-1")
+        # prune(keep=0) removes unreserved parked s2 but preserves reserved parked s1
+        res = ws.prune(keep=0)
+        self.assertEqual(res["removed"], ["s2"])
+        self.assertEqual(res["kept"], ["s1"])
+        self.assertTrue(c1.path.exists())
+        self.assertFalse(d1.path.exists())
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -16,6 +16,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+from .admission import AdmissionError
 from .agent_package import AgentPackageError
 from .claims import ClaimError, write_atomic
 from .council import CouncilError
@@ -29,7 +30,7 @@ from .unity_cli import UnityCliError
 from .workspace import TASK_ID, WorkspaceError
 
 ERRORS = (FlowError, ClaimError, WorkspaceError, MergeError, AgentPackageError, EditorError, UnityCliError, JudgeError,
-          CouncilError, SetupError)
+          CouncilError, SetupError, AdmissionError)
 HEAVY_COMMANDS = ("start", "land", "verdict", "decide", "withdraw", "finish", "prune", "golden", "editor")  # copy Libraries, run Editors
 TOOL_HOME = Path(__file__).resolve().parents[2]  # this repo, where upe.toml lives
 CLAIMS_WAIT = 5.0  # seconds `status` waits for the claims' lock; a change holds it for well under one
@@ -59,6 +60,7 @@ def parser() -> argparse.ArgumentParser:
     start.add_argument("--claim-new", action="append", default=[], metavar="FILE",
                        help="a file the task will make, which the base does not have yet; repeat for more")
     start.add_argument("--base", help="start from this ref instead of the target")
+    start.add_argument("--pool", help="use only slots reserved for this named pool in upe.toml [slot_pools]")
 
     for name, text in (("land", "merge, check, write the council brief"),
                        ("withdraw", "give up a pending land; the task keeps its slot, branch and claim"),
@@ -162,6 +164,9 @@ def main(argv: list[str] | None = None) -> int:
             lower_own_priority(flow.config.editor_priority)
         if args.job_child:
             _job_update(flow, args.job_child, state="running", pid=os.getpid(), created=process_created(os.getpid()))
+            # `queued` says the job waits for room under max_concurrent_editors; null once it has the room.
+            # `queued_s` is every second the job has waited so far, which `status` adds to a land's limit.
+            flow._queued = lambda info: _job_update(flow, args.job_child, queued=info, queued_s=round(flow.queued_s))
         code = run(flow, args)
     except ERRORS as exc:
         code = 2
@@ -188,7 +193,7 @@ def main(argv: list[str] | None = None) -> int:
 def run(flow: Flow, args: argparse.Namespace) -> int:
     if args.command == "start":
         brief = Path(args.brief[1:]).read_text(encoding="utf-8") if args.brief.startswith("@") else args.brief
-        task = flow.start(args.task_id, brief, args.claim, args.base, new=args.claim_new)
+        task = flow.start(args.task_id, brief, args.claim, args.base, new=args.claim_new, pool=args.pool)
         path = flow.workspaces.workspace(task.task_id).path
         tests = flow.tests_answer(path)
         # Every pair, not this task's: `start` refused any overlap with its own claim, so the pairs are other tasks',
@@ -286,12 +291,13 @@ def run(flow: Flow, args: argparse.Namespace) -> int:
             if task_id not in listed:
                 rows.append({"task": task_id, "state": "starting", "last": f"job {facts.job} beginning", "since": "",
                              **start_fields(None, facts), "next": flow.starting_step(task_id, facts)})
-        emit(args, {"tasks": rows, **({"claims_error": claims_error} if claims_error else {}),
+        editors = flow.editor_gate.report()
+        emit(args, {"tasks": rows, "editors": editors, **({"claims_error": claims_error} if claims_error else {}),
                     **({"claim_overlaps": overlaps} if overlaps else {})},
              "\n".join([f"{r['task']:24} {r['state']:16} {r['since']:25} {r['last']}"
                         + (f"\n{'':24} next: {r['next']}" if _misleads(r) else "") for r in rows]
                        + ([f"upe: {claims_error}"] if claims_error else [])
-                       + [f"upe: warning: {w}" for w in overlaps]))
+                       + [f"upe: warning: {w}" for w in overlaps] + [_render_editors(editors)]))
     elif args.command == "skill":
         written = install_skill(args.to, args.config, flow.config)
         emit(args, {"installed": [str(p) for p in written]}, "\n".join(f"installed {p}" for p in written))
@@ -335,6 +341,17 @@ def run(flow: Flow, args: argparse.Namespace) -> int:
     else:
         return outcome(args, getattr(flow, args.command)(args.task_id))
     return 0
+
+
+def _render_editors(editors: dict) -> str:
+    if editors.get("error"):
+        return f"Unity Editors: not counted ({editors['error']})"
+    if editors["limit"] <= 0:
+        return f"Unity Editors: {editors['running']} running (max_concurrent_editors is off)"
+    waiting = editors["waiting"]
+    return (f"Unity Editors: {editors['in_use']} of {editors['limit']} in use (max_concurrent_editors; {editors['running']} "
+            f"running, the user's own included, {editors['reserved']} reserved by upe)"
+            + (f"; {len(waiting)} queued: " + ", ".join(f"{w['what']} in {w['project']}" for w in waiting) if waiting else ""))
 
 
 def _render_land(land) -> str:

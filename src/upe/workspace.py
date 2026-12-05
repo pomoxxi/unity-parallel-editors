@@ -26,7 +26,7 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 import json
-from typing import Callable, Sequence
+from typing import Callable, Mapping, Sequence
 
 from .claims import file_lock, write_atomic
 from .cmdline import capped
@@ -36,6 +36,7 @@ Runner = Callable[..., subprocess.CompletedProcess]
 
 LOCKFILE = Path("Temp") / "UnityLockfile"
 TASK_ID = re.compile(r"^[a-z0-9][a-z0-9-]{0,47}$")
+POOL_NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,47}$")
 BRANCH_PREFIX = "upe/"
 SLOT = re.compile(r"^s[1-9][0-9]*$")
 # The id of a slot's `Library` as made, written when the golden's Library is copied in (a
@@ -117,6 +118,7 @@ class Workspaces:
         robocopy_threads: int = 16,
         local_copies: Sequence[str] = (),
         max_slots: int | None = None,
+        slot_pools: Mapping[str, Sequence[str]] | None = None,
     ) -> None:
         self.repo = Path(repo)
         self.root = Path(root)  # worktrees go here, one folder per task
@@ -127,6 +129,24 @@ class Workspaces:
         # store package kept out of git). Copied from the main checkout.
         self.local_copies = tuple(local_copies)
         self.max_slots = max_slots
+        self.slot_pools: dict[str, tuple[str, ...]] = {}
+        seen_reserved: dict[str, str] = {}
+        for pool_name, names in (slot_pools or {}).items():
+            if not isinstance(pool_name, str) or not POOL_NAME.match(pool_name):
+                raise WorkspaceError(f"slot pool name {pool_name!r} must be lowercase letters, digits and dashes")
+            slot_tuple = tuple(names)
+            if not slot_tuple:
+                raise WorkspaceError(f"slot pool {pool_name!r} must name at least one slot")
+            for slot_name in slot_tuple:
+                if not isinstance(slot_name, str) or not SLOT.match(slot_name):
+                    raise WorkspaceError(f"slot pool {pool_name!r} names invalid slot {slot_name!r}")
+                if slot_name in seen_reserved:
+                    raise WorkspaceError(
+                        f"slot {slot_name!r} is assigned to both pool {seen_reserved[slot_name]!r} and {pool_name!r}"
+                    )
+                seen_reserved[slot_name] = pool_name
+            self.slot_pools[pool_name] = slot_tuple
+        self._reserved_slots: frozenset[str] = frozenset(seen_reserved)
 
     # Git -----------------------------------------------------------------
 
@@ -183,13 +203,25 @@ class Workspaces:
                 return self.slots_dir / slot
         return None
 
-    def acquire(self, owner: str, branch: str | None, base: str, reset_branch: bool = False) -> Path:
+    def acquire(
+        self,
+        owner: str,
+        branch: str | None,
+        base: str,
+        reset_branch: bool = False,
+        pool: str | None = None,
+    ) -> Path:
         """Check `branch` out from `base` in a parked slot, or a new one. Returns its path.
 
         `reset_branch` moves an existing branch (a merge candidate left from an
         earlier try); otherwise an existing branch is refused, as git refuses it.
         `branch` None checks `base` out detached, and makes no branch (the target's run of a land).
+        When `pool` is given, only slots reserved for that pool in `slot_pools` may be acquired;
+        when `pool` is None, reserved pool slots are excluded so default tasks never steal them.
         """
+        if pool is not None and pool not in self.slot_pools:
+            known = ", ".join(sorted(self.slot_pools)) or "none"
+            raise WorkspaceError(f"unknown slot pool {pool!r} (configured pools: {known})")
         commit = self._git("rev-parse", "--verify", base + "^{commit}").strip()  # in the repo, not the slot
         existed = branch is None or bool(self._git("branch", "--list", branch).strip())  # None: no branch to delete
         if branch is None:
@@ -200,14 +232,38 @@ class Workspaces:
             slots = self._read_map()
             if owner in slots.values():
                 raise WorkspaceError(f"{owner} already has slot {self.path_of(owner)}")
-            parked = [name for name in sorted(slots, key=_slot_number)
-                      if slots[name] is None and self._reusable(self.slots_dir / name)]
-            if not parked and self.max_slots is not None and len(slots) >= self.max_slots:
-                raise WorkspaceError(
-                    f"slot limit reached ({len(slots)} of {self.max_slots} slots exist, none reusable); "
-                    "finish a task or run `upe prune`"
-                )
-            name = parked[0] if parked else _next_slot(slots)
+            if pool is not None:
+                allowed = self.slot_pools[pool]
+                parked = [name for name in allowed
+                          if name in slots and slots[name] is None and self._reusable(self.slots_dir / name)]
+                uncreated = [name for name in allowed if name not in slots]
+                if parked:
+                    name = parked[0]
+                elif uncreated:
+                    if self.max_slots is not None and len(slots) >= self.max_slots:
+                        raise WorkspaceError(
+                            f"slot limit reached ({len(slots)} of {self.max_slots} slots exist); "
+                            f"cannot create reserved slot {uncreated[0]} for pool {pool!r}"
+                        )
+                    name = uncreated[0]
+                else:
+                    busy_info = ", ".join(f"{n}={slots.get(n) or 'unusable'}" for n in allowed)
+                    raise WorkspaceError(
+                        f"slot pool {pool!r} has no free slot (reserved: {', '.join(allowed)}; state: {busy_info}); "
+                        f"finish a task in pool {pool!r} first and never take slots from other pools"
+                    )
+            else:
+                parked = [name for name in sorted(slots, key=_slot_number)
+                          if name not in self._reserved_slots and slots[name] is None and self._reusable(self.slots_dir / name)]
+                if not parked and self.max_slots is not None:
+                    uncreated_reserved = sum(1 for n in self._reserved_slots if n not in slots)
+                    if len(slots) + uncreated_reserved >= self.max_slots:
+                        raise WorkspaceError(
+                            f"slot limit reached ({len(slots)} of {self.max_slots} slots exist, "
+                            f"{len(self._reserved_slots)} reserved for pools, none reusable); "
+                            "finish a task or run `upe prune`"
+                        )
+                name = parked[0] if parked else _next_slot(slots, exclude=self._reserved_slots)
             slots[name] = owner
             self._write_map(slots)
         path = self.slots_dir / name
@@ -370,10 +426,10 @@ class Workspaces:
             raise WorkspaceError(f"task {task_id} has no worktree")
         return Workspace(task_id, path, BRANCH_PREFIX + task_id)
 
-    def create(self, task_id: str, base: str = "HEAD") -> Workspace:
+    def create(self, task_id: str, base: str = "HEAD", pool: str | None = None) -> Workspace:
         """Give the task a slot on a new branch `upe/<task>` from `base`."""
         self.check_id(task_id)
-        self.acquire(task_id, BRANCH_PREFIX + task_id, base)
+        self.acquire(task_id, BRANCH_PREFIX + task_id, base, pool=pool)
         return self.workspace(task_id)
 
     def is_dirty(self, ws: Workspace) -> bool:
@@ -496,8 +552,11 @@ class Workspaces:
                         if slots[name] == f"prune:{name}" and self.removal_begun(name, f"prune:{name}")]
             busy = [name for name in sorted(slots, key=_slot_number)
                     if slots[name] is not None and name not in resuming]
-            parked = [name for name in sorted(slots, key=_slot_number) if slots[name] is None]
-            kept = parked[:keep]
+            parked_reserved = [name for name in sorted(slots, key=_slot_number)
+                               if slots[name] is None and name in self._reserved_slots]
+            parked = [name for name in sorted(slots, key=_slot_number)
+                      if slots[name] is None and name not in self._reserved_slots]
+            kept = sorted(parked_reserved + parked[:keep], key=_slot_number)
             new_candidates = parked[keep:]
             for name in new_candidates:
                 slots[name] = f"prune:{name}"
@@ -610,5 +669,8 @@ def _slot_number(name: str) -> int:
     return int(name[1:]) if name[1:].isdigit() else 0
 
 
-def _next_slot(slots: dict[str, str | None]) -> str:
-    return f"s{max((_slot_number(n) for n in slots), default=0) + 1}"
+def _next_slot(slots: dict[str, str | None], exclude: frozenset[str] = frozenset()) -> str:
+    n = max((_slot_number(name) for name in slots), default=0) + 1
+    while f"s{n}" in exclude or f"s{n}" in slots:
+        n += 1
+    return f"s{n}"
