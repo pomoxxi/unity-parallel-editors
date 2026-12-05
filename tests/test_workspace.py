@@ -575,7 +575,7 @@ class SlotPoolTests(Base):
     def test_pool_uses_only_its_reserved_slot_and_refuses_when_busy(self):
         ws = Workspaces(
             self.repo, self.tmp / "wt", self.golden, robocopy_threads=2,
-            max_slots=3, slot_pools={"clouds-weather": ["s1"]},
+            max_slots=3, slot_pools={"long-runs": ["s1"]},
         )
         # Default task skips reserved s1 and gets s2
         d1 = ws.create("demo-1")
@@ -583,24 +583,24 @@ class SlotPoolTests(Base):
         # Default second task gets s3
         d2 = ws.create("demo-2")
         self.assertEqual(d2.path.name, "s3")
-        # Default third task is refused (s1 is reserved for clouds-weather, never stolen)
+        # Default third task is refused (s1 is reserved for long-runs, never stolen)
         with self.assertRaises(WorkspaceError) as ctx:
             ws.create("demo-3")
         self.assertIn("reserved", str(ctx.exception))
 
         # Pool task takes its dedicated s1
-        c1 = ws.create("cloud-1", pool="clouds-weather")
+        c1 = ws.create("long-1", pool="long-runs")
         self.assertEqual(c1.path.name, "s1")
         # Even when a default slot is parked, a second pool task refuses and NEVER steals s2
         ws.remove("demo-1")
         with self.assertRaises(WorkspaceError) as ctx2:
-            ws.create("cloud-2", pool="clouds-weather")
-        self.assertIn("clouds-weather", str(ctx2.exception))
-        # Finishing cloud-1 parks s1; default tasks still skip s1, and pool task reuses s1
-        ws.remove("cloud-1")
+            ws.create("long-2", pool="long-runs")
+        self.assertIn("long-runs", str(ctx2.exception))
+        # Finishing long-1 parks s1; default tasks still skip s1, and pool task reuses s1
+        ws.remove("long-1")
         d3 = ws.create("demo-3")
         self.assertEqual(d3.path.name, "s2")
-        c2 = ws.create("cloud-2", pool="clouds-weather")
+        c2 = ws.create("long-2", pool="long-runs")
         self.assertEqual(c2.path.name, "s1")
 
     def test_pool_validation_and_prune_protection(self):
@@ -610,13 +610,13 @@ class SlotPoolTests(Base):
             Workspaces(self.repo, self.tmp / "wt", self.golden, slot_pools={"a": ["bad"]})
         ws = Workspaces(
             self.repo, self.tmp / "wt", self.golden, robocopy_threads=2,
-            slot_pools={"clouds-weather": ["s1"]},
+            slot_pools={"long-runs": ["s1"]},
         )
         with self.assertRaises(WorkspaceError):
             ws.create("t1", pool="nonexistent")
-        c1 = ws.create("cloud-1", pool="clouds-weather")
+        c1 = ws.create("long-1", pool="long-runs")
         d1 = ws.create("demo-1")
-        ws.remove("cloud-1")
+        ws.remove("long-1")
         ws.remove("demo-1")
         # prune(keep=0) removes unreserved parked s2 but preserves reserved parked s1
         res = ws.prune(keep=0)

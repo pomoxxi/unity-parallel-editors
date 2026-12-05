@@ -7,8 +7,10 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from upe import __main__ as cli
+from upe import admission, flow as flow_module
 from upe.admission import (AdmissionError, Entry, Gate, Proc, Snapshot, State, WAITER_STALE_S, in_use, is_editor,
                            project_of)
 from upe.editor import Editor
@@ -185,6 +187,47 @@ class GateTests(unittest.TestCase):
             pass
         self.assertFalse((self.dir / "editors.json").exists())
 
+    def test_a_wait_that_is_refused_still_ends_for_the_one_told_of_it(self):
+        told = []
+        gate = self.gate(on_wait=told.append, queue_limit_s=0.2)
+        for i in range(3):
+            gate.admit(f"C:/work/slots/s{i}", "batch Editor", 60)
+        told.clear()
+        with self.assertRaises(AdmissionError) as ctx:
+            gate.admit("C:/work/slots/s9", "unity test", 60)
+        self.assertIn("`upe editor close`", str(ctx.exception))
+        self.assertIn("`upe editor close`", told[0]["message"])
+        self.assertIsNone(told[-1])  # a job's record does not keep saying `queued`
+        self.assertEqual([i for i, t in enumerate(told) if t is None], [len(told) - 1])
+
+    def test_a_launch_that_never_waited_tells_no_one(self):
+        told = []
+        self.gate(on_wait=told.append).admit("C:/work/slots/s1", "batch Editor", 60)
+        self.assertEqual(told, [])
+
+    def test_a_table_that_cannot_be_read_refuses_the_launch_and_status_says_so(self):
+        def unread():
+            raise AdmissionError("the process table could not be read")
+
+        gate = self.gate(unread)
+        with self.assertRaises(AdmissionError):
+            gate.admit("C:/work/slots/s1", "batch Editor", 60)
+        self.assertEqual((self.state().reservations, self.state().waiting), ([], []))
+        report = gate.report()
+        self.assertEqual((report["in_use"], report["running"], report["limit"]), (None, None, 3))
+        self.assertIn("could not be read", report["error"])
+        self.assertIn("not counted", cli._render_editors(report))
+
+    @unittest.skipUnless(sys.platform == "win32", "the process table is read on Windows only")
+    def test_an_empty_process_table_is_one_that_was_not_read(self):
+        with mock.patch("upe.editor._process_table", return_value=[]):
+            with self.assertRaises(AdmissionError) as ctx:
+                admission.snapshot()
+            self.assertIn("cannot be counted", str(ctx.exception))
+            with self.assertRaises(AdmissionError):  # the gate's own scan: no Editor starts uncounted
+                Gate(self.dir, 3).admit("C:/work/slots/s1", "batch Editor", 60)
+        self.assertEqual(self.state().reservations, [])
+
     def test_hold_gives_the_room_back_even_on_an_error(self):
         gate = self.gate()
         with self.assertRaises(RuntimeError):
@@ -295,6 +338,8 @@ class LaunchPathTests(unittest.TestCase):
                                 unity_cli=Path(CLI))
             flow = cli.Flow(config)
             self.assertIs(flow.editor.gate, flow.editor_gate)
+            with mock.patch.object(flow_module.UnityCli, "check_version"):
+                self.assertIs(flow.cli.gate, flow.editor_gate)
             self.assertEqual(flow.editor_gate.limit, 3)
             self.assertEqual(flow.editor_gate.path, tmp / "work" / ".upe" / "editors.json")
             said, queued = [], []
@@ -302,6 +347,24 @@ class LaunchPathTests(unittest.TestCase):
             flow._editor_queue({"message": "queued for a Unity Editor"})
             flow._editor_queue(None)
             self.assertEqual((said, queued), (["queued for a Unity Editor"], [{"message": "queued for a Unity Editor"}, None]))
+
+    def test_a_lands_limit_grows_by_the_time_its_job_waited_for_room(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp).resolve()
+            flow = cli.Flow(cli.Config(repo=tmp / "game", root=tmp / "work", golden=tmp / "golden",
+                                       unity_editor=Path(EDITOR), unity_cli=Path(CLI)))
+            flow._say = lambda text: None
+            flow._editor_queue({"message": "queued", "waited_s": 30})
+            flow._editor_queue({"message": "queued", "waited_s": 40})
+            self.assertEqual(flow.queued_s, 40)  # one wait, told twice
+            flow._editor_queue(None)
+            flow._editor_queue({"message": "queued", "waited_s": 5})
+            self.assertEqual(flow.queued_s, 45)  # a second wait adds to the first
+            facts = flow._job_facts("land-x-20260101T000000", {"state": "running", "queued_s": 45})
+            self.assertEqual(facts["queued_s"], 45)
+            self.assertEqual(flow._job_facts("land-x-20260101T000000", {"state": "running", "queued_s": "45"})["queued_s"], 0)
+            land = flow._bounded(flow_module.Land(running=True, queued_s=45), None)
+            self.assertEqual(land.limit_s, flow.land_limit_s() + 45)
 
 
 class ConfigTests(unittest.TestCase):
@@ -318,6 +381,23 @@ class ConfigTests(unittest.TestCase):
                 self.assertEqual(cli.Config.load(path).max_concurrent_editors, want)
             for bad in ("max_concurrent_editors = -1\n", "max_concurrent_editors = true\n", 'max_concurrent_editors = "3"\n',
                         "max_concurrent_editors = 2.5\n"):
+                with self.subTest(bad=bad):
+                    path.write_text(base + bad, encoding="utf-8")
+                    with self.assertRaises(cli.FlowError):
+                        cli.Config.load(path)
+
+    def test_slot_pools_are_read_and_a_wrong_table_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp).resolve()
+            path = tmp / "tool" / "upe.toml"
+            path.parent.mkdir()
+            base = f'repo = "{(tmp / "g").as_posix()}"\nroot = "{(tmp / "w").as_posix()}"\ngolden = "{(tmp / "o").as_posix()}"\n'
+            path.write_text(base, encoding="utf-8")
+            self.assertEqual(cli.Config.load(path).slot_pools, {})
+            path.write_text(base + '[slot_pools]\nlong-runs = ["s1", "s4"]\n', encoding="utf-8")
+            self.assertEqual(cli.Config.load(path).slot_pools, {"long-runs": ("s1", "s4")})
+            for bad in ('slot_pools = "s1"\n', "[slot_pools]\nlong-runs = []\n", '[slot_pools]\nlong-runs = "s1"\n',
+                        "[slot_pools]\nlong-runs = [1]\n"):
                 with self.subTest(bad=bad):
                     path.write_text(base + bad, encoding="utf-8")
                     with self.assertRaises(cli.FlowError):

@@ -88,6 +88,7 @@ class Land:
     # command that holds the lock and has not yet written its own entry would not have written.
     since_sure: bool = True
     limit_s: int | None = None  # past this, a land that still runs is told to the user
+    queued_s: int = 0  # how long its job has waited for room under max_concurrent_editors, which `limit_s` holds
     over: bool = False  # it has run longer than `limit_s`, counted from `since`
     log: str = ""  # the job's log, when there is one
     later_job: str = ""  # a land job of the task made after this land started, which ended before writing its entry
@@ -145,7 +146,9 @@ JOB_CLOCK_SKEW_S = 5
 # it reads its merge, after the limit is fixed. On a test project of about 17,000 tracked files a scene check splits
 # only when a land changes more than about 300 scenes and prefabs, and its whole test suite (about 150 test files) is
 # one class list. It is counted from the newest "land started", which each try writes again (with a job, the newer of
-# that and the job's start).
+# that and the job's start). A wait for room under max_concurrent_editors is not in it: a land's job writes how long it
+# has waited (`queued_s`), and `_bounded` adds that. Not added: the waits of a land with no job, and the time a land
+# waits on another land's baseline run while that other land is the one waiting for room.
 LAND_SLACK_S = 1800
 TEST_RUN_SLACK_S = 300  # what `run_tests` gives a run past its tries' `test_timeout_s` (checks.py)
 BASELINE_WAIT_SLACK_S = 900  # what `_test_baseline` waits past `test_timeout_s` for another land's baseline run
@@ -705,6 +708,8 @@ class Flow:
         self._cli = cli
         self._editor = editor
         self._queued: Callable[[dict | None], None] = lambda info: None  # __main__ writes it into a job's record
+        self._queued_before = 0.0  # seconds this process waited for an Editor in the waits that have ended
+        self._queued_now = 0.0  # seconds it has waited in the wait it is in
         self.editor_gate = admission.Gate(self.state_dir, config.max_concurrent_editors, editor_exe=config.unity_editor,
                                           cli_exe=config.unity_cli, on_wait=self._editor_queue)
         self.package_source = package_source
@@ -732,10 +737,18 @@ class Flow:
         return self._editor
 
     def _editor_queue(self, info: dict | None) -> None:
-        """A launch waits for room under max_concurrent_editors (`info`), or got it after waiting (None)."""
+        """A launch waits for room under max_concurrent_editors (`info`), or its wait ended (None)."""
         if info is not None:
             self._say(info["message"])
+            self._queued_now = float(info.get("waited_s", 0))
+        else:
+            self._queued_before, self._queued_now = self._queued_before + self._queued_now, 0.0
         self._queued(info)
+
+    @property
+    def queued_s(self) -> float:
+        """Every second this process has waited for room for an Editor, as far as the gate has told it."""
+        return self._queued_before + self._queued_now
 
     # Records -------------------------------------------------------------
 
@@ -851,7 +864,9 @@ class Flow:
                 missing = True
             return {"job": job_id, "job_record": "missing" if missing else "unreadable"}
         exit_code = record.get("exit_code")
+        queued_s = record.get("queued_s")
         return {"job": job_id, "job_state": str(record.get("state", "")),
+                "queued_s": queued_s if isinstance(queued_s, int) and not isinstance(queued_s, bool) and queued_s > 0 else 0,
                 "exit_code": exit_code if isinstance(exit_code, int) else None,
                 "log": record["log"] if isinstance(record.get("log"), str) else ""}
 
@@ -865,7 +880,9 @@ class Flow:
     def _bounded(self, land: Land, since: datetime | None, *, sure: bool = True, limit_s: int | None = None) -> Land:
         """`land` with its limit (a land's, unless `limit_s`), and its start when known. A start in the future (the
         clock set back since) is not one the agent or the tool can count from: it is left out, as one not known."""
-        land.limit_s = limit_s or self.land_limit_s()
+        # A wait for room under max_concurrent_editors is not the land running long: its job's record says how long
+        # it has waited, and the limit grows by that. A land with no job has no record, so its waits are not known.
+        land.limit_s = (limit_s or self.land_limit_s()) + land.queued_s
         if since is not None and (_now() - since).total_seconds() >= -JOB_CLOCK_SKEW_S:
             land.since = since.isoformat(timespec="seconds")
             land.since_sure = sure
@@ -1193,6 +1210,10 @@ class Flow:
         """Claim, isolate, and put the tool's package in. Raises ClaimRefused on overlap. `new` names files the task
         will make, which the base does not have; the claim gets them too (`_claim_at`). `pool` limits the slot to
         those reserved for that named pool in upe.toml [slot_pools]."""
+        pools = getattr(self.workspaces, "slot_pools", {})
+        if pool is not None and pool not in pools:  # before anything is claimed
+            raise FlowError(f"unknown slot pool {pool!r} (pools in upe.toml [slot_pools]: "
+                            f"{', '.join(sorted(pools)) or 'none'}); nothing was claimed")
         if self._task_path(task_id).exists():
             try:
                 task = self.task(task_id)
@@ -2219,7 +2240,12 @@ class Flow:
         Two lands on one target commit run it once: the second waits for the first's result."""
         commit = self._git(worktree, "rev-parse", "HEAD").strip()
         cache = self.kept.path(commit)
-        wait = self.config.test_timeout_s + BASELINE_WAIT_SLACK_S  # counted in `land_limit_s`
+        # The first part is counted in `land_limit_s`. The lock's holder may itself wait for room under
+        # max_concurrent_editors before its run begins, for as long as the gate lets a launch wait, so this wait
+        # is longer by that much while the cap is on: a second land waits, as the first does, and is not refused.
+        wait = self.config.test_timeout_s + BASELINE_WAIT_SLACK_S
+        if self.editor_gate.limit > 0:
+            wait += self.editor_gate.queue_limit_s
         with file_lock(cache.with_suffix(".lock"), FlowError, timeout=wait, what=f"the test baseline for {commit[:12]}"):
             known = self.kept.get(commit)
             if known is not None:

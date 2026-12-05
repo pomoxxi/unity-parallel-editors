@@ -58,7 +58,7 @@ max_concurrent_editors = 3
 # Tasks started with `--pool <name>` may ONLY take those slots; tasks without `--pool`
 # never touch them and cannot starve them.
 # [slot_pools]
-# clouds-weather = ["s1"]
+# long-runs = ["s1"]
 
 # CPU priority of everything the tool runs (git, robocopy, the CLI, Editors).
 # "below_normal" gives way to the user's own programs when the CPU is busy; the

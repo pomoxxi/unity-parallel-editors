@@ -279,6 +279,24 @@ class StartTests(FlowCase):
         self.assertEqual(flow.task("dash").state, "working")
         self.assertEqual(len(flow.task("dash").stamps), len(flow.task("dash").history), "every history entry has its time")
 
+    def test_a_pool_start_takes_the_pools_slot_and_a_plain_start_never_does(self):
+        self.config.slot_pools = {"long-runs": ("s2",)}
+        flow = self.flow()
+        flow.start("dash", "Add a dash.", ["Assets/Features/Dash/"])
+        flow.start("soak", "Soak the build.", ["Assets/Features/Soak/"], pool="long-runs")
+        flow.start("jump", "Add a jump.", ["Assets/Features/Jump/"])
+        self.assertEqual([flow.workspaces.workspace(t).path.name for t in ("dash", "soak", "jump")], ["s1", "s2", "s3"])
+
+    def test_an_unknown_pool_is_refused_before_anything_is_claimed(self):
+        self.config.slot_pools = {"long-runs": ("s2",)}
+        flow = self.flow()
+        with self.assertRaises(FlowError) as ctx:
+            flow.start("dash", "Add a dash.", ["Assets/Features/Dash/"], pool="nope")
+        self.assertIn("unknown slot pool 'nope'", str(ctx.exception))
+        self.assertIn("long-runs", str(ctx.exception))
+        self.assertEqual(flow.registry.all(), {})
+        flow.start("dash", "Add a dash.", ["Assets/Features/Dash/"])  # the id and the folder are still free
+
     def test_starting_a_task_id_in_use_says_what_it_is(self):
         flow = self.flow()
         flow.start("dash", "Add a dash.", ["Assets/Features/Dash/"])

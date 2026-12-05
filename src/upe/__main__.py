@@ -165,7 +165,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.job_child:
             _job_update(flow, args.job_child, state="running", pid=os.getpid(), created=process_created(os.getpid()))
             # `queued` says the job waits for room under max_concurrent_editors; null once it has the room.
-            flow._queued = lambda info: _job_update(flow, args.job_child, queued=info)
+            # `queued_s` is every second the job has waited so far, which `status` adds to a land's limit.
+            flow._queued = lambda info: _job_update(flow, args.job_child, queued=info, queued_s=round(flow.queued_s))
         code = run(flow, args)
     except ERRORS as exc:
         code = 2
@@ -343,6 +344,8 @@ def run(flow: Flow, args: argparse.Namespace) -> int:
 
 
 def _render_editors(editors: dict) -> str:
+    if editors.get("error"):
+        return f"Unity Editors: not counted ({editors['error']})"
     if editors["limit"] <= 0:
         return f"Unity Editors: {editors['running']} running (max_concurrent_editors is off)"
     waiting = editors["waiting"]

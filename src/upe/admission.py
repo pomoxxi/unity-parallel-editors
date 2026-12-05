@@ -135,10 +135,15 @@ def _details(pid: int) -> tuple[str | None, str | None]:
 
 
 def snapshot(editor_exe: Path | str | None = None, cli_exe: Path | str | None = None) -> Snapshot:
-    """The live Editors now, and the process table to tell whose they are."""
+    """The live Editors now, and the process table to tell whose they are. Raises AdmissionError when Windows gives
+    no process table: with no table no live Editor would count, the user's own included, and the cap would be off
+    without a word. A table that was read always holds this process, so an empty one was not read."""
     from .editor import _process_table  # editor imports this module
 
     table = tuple(_process_table())
+    if not table and sys.platform == "win32":
+        raise AdmissionError("the process table could not be read, so the running Unity Editors cannot be counted "
+                             "and no Editor is started; run the command again, and tell the user if it repeats")
     procs = []
     for pid, parent, name in table:
         if name.lower() != "unity.exe":
@@ -304,14 +309,20 @@ class Gate:
         """Reserve room for one Editor, waiting in turn when there is none. Returns the reservation's id."""
         ticket, began = uuid.uuid4().hex, self._clock()
         mine = Entry(ticket, self.pid, self._created(self.pid), str(project), what, began)
+        told: list[float] = []  # when `on_wait` was last told of the wait; empty if it never was
         try:
-            return self._queue(mine, began, expected_s)
+            return self._queue(mine, began, expected_s, told)
         except BaseException:  # Ctrl-C too: a waiter left behind would hold back the ones after it
             self.release(ticket)
             raise
+        finally:
+            # However the wait ended (room, a refusal, Ctrl-C), it is over: a job's record must not keep saying
+            # `queued`. Outside the record's lock, which `on_wait` has no need of.
+            if told and self.on_wait:
+                self.on_wait(None)
 
-    def _queue(self, mine: Entry, began: float, expected_s: float) -> str:
-        ticket, what, told = mine.id, mine.what, None
+    def _queue(self, mine: Entry, began: float, expected_s: float, told: list[float]) -> str:
+        ticket, what = mine.id, mine.what
         while True:
             now = self._clock()
             with file_lock(self.lock, AdmissionError, timeout=LOCK_WAIT_S, what="the Editor admission record"):
@@ -332,22 +343,23 @@ class Gate:
                     mine.expires = now + expected_s + HOLD_MARGIN_S
                     state.reservations.append(mine)
                     state.save(self.path)
-                    if told is not None and self.on_wait:
-                        self.on_wait(None)
                     return ticket
                 state.save(self.path)
                 used = in_use(state.reservations, snap, self._created)
             if now - began > self.queue_limit_s:
                 raise AdmissionError(
                     f"no room for a Unity Editor for {self.queue_limit_s / 3600:g} h: {used} of {self.limit} "
-                    f"(max_concurrent_editors) in use; close an Editor, or wait for a running one to end")
-            if told is None or now - told >= TELL_EVERY_S:
-                told = now
+                    f"(max_concurrent_editors) in use; close an Editor (one this task opened with "
+                    f"`upe editor open` counts: `upe editor close` ends it), or wait for a running one to end")
+            if not told or now - told[0] >= TELL_EVERY_S:
+                told[:] = [now]
                 if self.on_wait:
                     self.on_wait({"what": what, "since": began, "waited_s": round(now - began),
                                   "in_use": used, "limit": self.limit, "ahead": ahead,
                                   "message": f"queued for a Unity Editor ({what}): {used} of {self.limit} in use "
-                                             f"(max_concurrent_editors), {ahead} ahead; waited {now - began:.0f} s"})
+                                             f"(max_concurrent_editors), {ahead} ahead; waited {now - began:.0f} s. "
+                                             f"An Editor this task opened with `upe editor open` counts: "
+                                             f"`upe editor close` ends it"})
             self._sleep(self.poll_s)
 
     def release(self, ticket: str) -> None:
@@ -365,11 +377,17 @@ class Gate:
             state.save(self.path)
 
     def report(self) -> dict:
-        """What `status` shows: the cap, the Editors running and reserved, and the launches waiting. Reads only."""
+        """What `status` shows: the cap, the Editors running and reserved, and the launches waiting. Reads only.
+        When the process table cannot be read, `in_use` and `running` are None and `error` says why: `status` still
+        answers, and a launch would be refused."""
         state = State.load(self.path)
         self._prune(state, self._clock())
-        snap = self._scan()
+        waiting = [{"what": e.what, "project": e.project, "pid": e.pid} for e in
+                   sorted(state.waiting, key=lambda e: e.order)]
+        try:
+            snap = self._scan()
+        except AdmissionError as exc:
+            return {"limit": self.limit, "in_use": None, "running": None, "reserved": len(state.reservations),
+                    "waiting": waiting, "error": str(exc)}
         return {"limit": self.limit, "in_use": in_use(state.reservations, snap, self._created),
-                "running": len(snap.editors), "reserved": len(state.reservations),
-                "waiting": [{"what": e.what, "project": e.project, "pid": e.pid} for e in
-                            sorted(state.waiting, key=lambda e: e.order)]}
+                "running": len(snap.editors), "reserved": len(state.reservations), "waiting": waiting}
