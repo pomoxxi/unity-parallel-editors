@@ -1,4 +1,8 @@
-"""A machine-wide cap on running Unity Editors, and the queue that waits for room under it.
+"""A cap on the Unity Editors running on this machine, and the queue that waits for room under it.
+
+Live Editors are counted across the whole machine. Reservations are kept per `root` (the record is in its state
+folder), so two configs with different roots do not see each other's launches that are still starting: for the
+seconds until such an Editor shows in the process table, the two together can pass the cap.
 
 Unity's Editor Software Terms allow a seat no more than 3 concurrent Editor instances on one computer, GUI and
 batch mode together. `max_slots` caps worktrees on disk, not running Editors, so every Editor the tool starts
