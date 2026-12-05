@@ -15,7 +15,7 @@ from upe.editor import Editor
 from upe.unity_cli import UnityCli
 
 EDITOR = "C:/work/Unity/6000.3.0f1/Editor/Unity.exe"
-CLI = "C:/Users/someone/AppData/Local/Unity/bin/unity.exe"
+CLI = "C:/work/Unity/bin/unity.exe"
 TOOLS = "C:/work/Unity/6000.3.0f1/Editor/Data/Tools"
 
 
@@ -36,7 +36,7 @@ def dead_pid() -> int:
 class ProcessFilterTests(unittest.TestCase):
     def test_only_the_editor_executable_counts(self):
         self.assertTrue(is_editor(editor_proc(1)))
-        self.assertTrue(is_editor(Proc(2, 1, "unity.exe", "D:\\X\\2022.3.1f1\\EDITOR\\UNITY.EXE", "")))  # case-blind
+        self.assertTrue(is_editor(Proc(2, 1, "unity.exe", "C:\\WORK\\2022.3.1f1\\EDITOR\\UNITY.EXE", "")))  # case-blind
 
     def test_the_cli_shares_the_name_but_not_the_path(self):
         cli_proc = Proc(3, 1, "unity.exe", CLI.replace("/", "\\"), f'{CLI} test "C:/work/slots/s1"')
