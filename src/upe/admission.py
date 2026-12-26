@@ -207,7 +207,8 @@ class State:
             if strict and not isinstance(rows, list):
                 raise ValueError("invalid Editor list")
             found = [e for e in (Entry.read(r) for r in rows or [] if isinstance(r, dict)) if e]
-            if strict and len(found) != len(rows):
+            if strict and (len(found) != len(rows) or any(type(e.pid) is not int or not 0 < e.pid <= 0xffffffff
+                                                         for e in found)):
                 raise ValueError("invalid Editor entry")
             return found
         nxt = raw.get("next")

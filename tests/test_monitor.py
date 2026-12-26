@@ -143,6 +143,18 @@ class MonitorTests(unittest.TestCase):
         self.assertEqual(data["queue"], [])
         self.assertNotIn("private", str(data))
 
+    def test_invalid_queue_pid_does_not_reach_windows_or_expose_paths(self):
+        now = time.time()
+        entry = admission.Entry("w", 2**80, None, "private", "private", now, seen=now)
+        admission.State(waiting=[entry]).save(self.state / "editors.json")
+        with patch("upe.admission.snapshot", return_value=admission.Snapshot((), ())), \
+                patch("upe.monitor.gpus", return_value=None):
+            data = self.observe("--json")
+        self.assertIsNone(data["queue"])
+        self.assertIsNone(data["editors"]["in_use"])
+        self.assertIn("Editor admission record unavailable", data["warnings"])
+        self.assertNotIn("private", str(data))
+
     def test_bad_records_and_unreadable_processes_are_unknown(self):
         self.write("slots.json", ["private"])
         self.write("tasks/broken.json", {})
