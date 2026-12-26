@@ -16,6 +16,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+from . import monitor
 from .admission import AdmissionError
 from .agent_package import AgentPackageError
 from .claims import ClaimError, write_atomic
@@ -78,6 +79,9 @@ def parser() -> argparse.ArgumentParser:
 
     status = sub.add_parser("status", help="list tasks and their states, or one task's whole history")
     status.add_argument("task_id", nargs="?")
+
+    observe = sub.add_parser("monitor", help="read machine load, Editors, slots, tasks, jobs and the Editor queue")
+    observe.add_argument("--watch", action="store_true", help="repeat after five seconds (one JSON object per line with --json)")
 
     job = sub.add_parser("job", help="the state of a --detach job, and the end of its log")
     job.add_argument("job_id")
@@ -149,6 +153,8 @@ def main(argv: list[str] | None = None) -> int:
              stream=sys.stderr)
         return 2
     args.config = args.config or default_config()
+    if args.command == "monitor":
+        return run_monitor(args)
     if args.command == "setup":
         return setup(args)
     if not args.config.exists():
@@ -188,6 +194,30 @@ def main(argv: list[str] | None = None) -> int:
     if args.job_child:
         _job_update(Flow(Config.load(args.config)), args.job_child, state="done", exit_code=code)
     return code
+
+
+def run_monitor(args: argparse.Namespace) -> int:
+    # Detaching even a read-only command would create a job and a log.
+    if args.detach or args.job_child is not None:
+        message = "monitor runs only in the foreground"
+        emit(args, {"error": message}, message, stream=sys.stderr)
+        return 2
+    try:
+        flow = Flow(Config.load(args.config))
+    except (FlowError, WorkspaceError, OSError, TypeError, ValueError):
+        message = "cannot read monitor settings; check upe.toml with upe setup --check"
+        emit(args, {"error": message}, message, stream=sys.stderr)
+        return 2
+    completed = {}
+    try:
+        while True:
+            data = monitor.snapshot(flow, completed)
+            emit(args, data, monitor.render(data))
+            if not args.watch:
+                return 0
+            time.sleep(5)
+    except KeyboardInterrupt:
+        return 0 if args.watch else 130
 
 
 def run(flow: Flow, args: argparse.Namespace) -> int:

@@ -69,10 +69,31 @@ upe decide dash land         # the user, at a terminal, only after a split counc
 upe withdraw dash            # give up a pending land; the task keeps its slot, branch and claim
 upe finish dash              # park the slot for the next task
 upe status [<task>]
+upe monitor                  # one read-only snapshot
+upe --json monitor           # the same snapshot for an agent
+upe monitor --watch          # repeat until Ctrl+C
 upe judge --watch            # shares the CPU among the Editors
 ```
 
 Run the `upe` console script, or `python -I -m upe`. Never run plain `python -m upe` from inside a worktree: a branch could ship its own `upe` folder. `<root>/.upe/runs/<task>/` holds the merge report, the check results, the council brief, the verdicts and the Editor logs.
+
+## Reading the monitor
+
+`upe monitor` reads the machine and the configured UPE records. It never starts Unity, reserves a slot, changes priorities or repairs records. It takes no UPE locks, so a job may change state during a sample. Use `upe status <task>` for the next step and `upe job <id>` for the job log.
+
+`upe --json monitor` prints one object with `version` 1 and a UTC `taken` time. Add `--watch` for one object per line, with a five-second pause between samples. Stop with Ctrl+C. The command runs in the foreground only.
+
+| Field | What it shows |
+| --- | --- |
+| `host` | CPU use across the host, used and total RAM in MiB, and GPU use and VRAM per device when NVIDIA's `nvidia-smi` is available in Windows System32. Unknown readings are `null`. Zero is a measurement. |
+| `editors` | `running` counts all Editors, including yours. `in_use` pairs those Editors with UPE launch reservations so each counts once. With the cap off, `limit` is 0 and `available` is `null`. |
+| `queue` | Live Editor requests in order, with wait time, number ahead, and a slot and job ID when known. The reason is `editor_limit`, `earlier_launch`, or `editor_admission` when the exact cause is unclear. |
+| `slots` | The slot limit and recorded slots. A busy slot has an owner. A parked slot has none. A pool limits who can claim it. Editor counts here include only processes matched by project path. |
+| `tasks` | Unfinished tasks, their saved state and last declared activity. A declaration can outlive the work. |
+| `jobs` | All live detached jobs, the stale count and five most recent stale IDs, and totals for done, failed (nonzero exit) and unreadable records. A stale record says started or running but its process is gone or its PID was reused. Older records without a process start time rely on the PID alone. |
+| `warnings` | Problems reading state. An unavailable queue, slot list or job summary is `null`. |
+
+The first sample reads the job history. Later samples reuse unchanged completed results in memory. Output includes task, job and pool names. It omits project paths, command lines, notes, briefs and logs.
 
 ## How it works
 

@@ -189,15 +189,27 @@ class State:
     next: int = 1
 
     @classmethod
-    def load(cls, path: Path) -> "State":
+    def load(cls, path: Path, *, strict: bool = False) -> "State":
         try:
             raw = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return cls()
         except (OSError, ValueError):
+            if strict:
+                raise
             return cls()  # none yet, or unreadable: live Editors still count, so the cap holds
         if not isinstance(raw, dict):
+            if strict:
+                raise ValueError("invalid Editor record")
             return cls()
         def entries(key):
-            return [e for e in (Entry.read(r) for r in raw.get(key) or [] if isinstance(r, dict)) if e]
+            rows = raw.get(key, [])
+            if strict and not isinstance(rows, list):
+                raise ValueError("invalid Editor list")
+            found = [e for e in (Entry.read(r) for r in rows or [] if isinstance(r, dict)) if e]
+            if strict and len(found) != len(rows):
+                raise ValueError("invalid Editor entry")
+            return found
         nxt = raw.get("next")
         return cls(entries("reservations"), entries("waiting"), nxt if isinstance(nxt, int) else 1)
 

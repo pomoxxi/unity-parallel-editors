@@ -215,7 +215,16 @@ def write_atomic(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
     tmp.write_text(text, encoding="utf-8")
-    os.replace(tmp, path)
+    # Windows can refuse a rename while a monitor or status read has the old record open.
+    # Give a short read time to finish, then surface persistent permission errors as before.
+    for attempt in range(4):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError as exc:
+            if attempt == 3 or path.suffix != ".json" or getattr(exc, "winerror", None) not in (5, 32):
+                raise
+            time.sleep(0.01)
 
 
 def _try_lock(fd: int) -> None:
