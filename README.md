@@ -89,6 +89,12 @@ Run the `upe` console script, or `python -I -m upe`. Never run plain `python -m 
 
 On the test project each slot was about 16 GB: 7.5 GB of checkout and 8.5 GB of `Library`. The golden is one more of those. Put `root` and `golden` on the same local drive with room, and out of cloud-synced folders. If you exclude slot folders from antivirus scanning for speed, exclude only their `Library` folders.
 
+### Return reserved slots to general use
+
+Remove the pool's entry (for example, `long-runs = ["s1"]`) from `[slot_pools]` in your local `upe.toml`. To release all reservations, remove the whole `[slot_pools]` section. Drop `--pool long-runs` from any commands that used that pool.
+
+The next `upe start` can reuse a parked slot with its existing Library. A busy slot stays with its task until `upe finish` parks it. Leave `max_slots` unchanged and skip `upe prune` if you want to keep those workspaces.
+
 ## Limits and trust
 
 - Agents run as your OS user, with your rights. The tool is a guardrail, not a sandbox. A deliberate agent can get around it. Branch code runs in batch Editors before the council sees it.

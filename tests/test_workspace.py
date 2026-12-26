@@ -6,6 +6,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from unittest import mock
 
+from upe.flow import Config, Flow
 from upe.workspace import LOCKFILE, WorkspaceError, Workspaces, clear_stale_lock, lock_state
 
 
@@ -572,6 +573,20 @@ class RobocopyExitCodes(Base):
 
 
 class SlotPoolTests(Base):
+    def test_removing_a_pool_returns_its_parked_slot_to_general_use(self):
+        config = self.tmp / "upe.toml"
+        shared = 'repo = "game"\nroot = "wt"\ngolden = "golden"\nmax_slots = 1\n'
+        config.write_text(shared + '[slot_pools]\nlong-runs = ["s1"]\n', encoding="utf-8")
+        reserved = Flow(Config.load(config)).workspaces
+        original = reserved.create("soak", pool="long-runs")
+        reserved.remove("soak")
+        with self.assertRaises(WorkspaceError):
+            reserved.create("regular")
+
+        config.write_text(shared, encoding="utf-8")
+        reopened = Flow(Config.load(config)).workspaces
+        self.assertEqual(reopened.create("regular").path, original.path)
+
     def test_pool_uses_only_its_reserved_slot_and_refuses_when_busy(self):
         ws = Workspaces(
             self.repo, self.tmp / "wt", self.golden, robocopy_threads=2,
