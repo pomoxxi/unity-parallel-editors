@@ -45,7 +45,7 @@ jobs:
         run: |
           $FAST = @(
             "test_agent_package.py","test_claims.py","test_council.py","test_editor.py",
-            "test_judge.py","test_kept.py","test_main.py","test_mutate.py","test_next_rows.py",
+            "test_judge.py","test_kept.py","test_main.py","test_monitor.py","test_mutate.py","test_next_rows.py",
             "test_project_settings.py","test_report_shapes.py","test_setup.py",
             "test_unity_cli.py","test_work_states.py","test_checks.py","test_workspace.py",
             "test_argv_capped.py","test_grep_owner.py"
