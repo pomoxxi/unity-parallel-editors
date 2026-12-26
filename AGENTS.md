@@ -11,6 +11,8 @@ Read `CONTRIBUTING.md` first; its rules apply to you too. In short:
 
 Where things are: `src/upe/` (the CLI; `flow.py` runs a task from start to land, `merge.py` and `checks.py` the merge and its checks), `tests/`, `skill/upe/SKILL.md` (what an agent using the tool reads), `unity/com.upe.agent/` (the Editor-side helper), `DESIGN.md` (decisions and the flow).
 
+Use `upe --json monitor` in the foreground to inspect Editor capacity, slots and waiting jobs. Keep the versioned output in `src/upe/monitor.py`, its tests, the README and the agent skill in sync. A snapshot never authorizes taking a slot or stopping a job.
+
 ## Merging pull requests
 
 - Merge your own pull requests once checks pass; do not ask the maintainer to merge them.
